@@ -7763,7 +7763,7 @@ try {
 ═══ РАЗДЕЛ 1: ГОЛЫ, ОПАСНЫЕ МОМЕНТЫ, ОТМЕНА ГОЛА И СЧЁТ (СТРОГО!) ═══
 • Движок подсчитывает счёт, бомбардиров и статистику ИСКЛЮЧИТЕЛЬНО по событиям с "type": "goal" или "type": "own_goal".
 • Гол засчитан = ОБЯЗАТЕЛЬНО отдельное событие "type": "goal" (или "own_goal" при автоголе), после чего счёт на табло меняется (+1). В событии "goal" в "team" указывай забившую команду, в "players" — [автор гола] или [автор гола, ассистент]. В "own_goal" в "team" указывай команду, В ПОЛЬЗУ КОТОРОЙ засчитан гол (кому прибавляется +1 на табло), а в "players" — [игрок, срезавший мяч в свои ворота].
-• Если гола НЕТ (удар отбит вратарём, заблокирован, прошёл мимо, попал в штангу/перекладину) — ЗАПРЕЩЕНО писать в тексте «ГОЛ!», «мяч в сетке!», «счёт открыт», «1:0» и т.п. В самом событии "shot", "freekick" или "penalty" строго ЗАПРЕЩЕНО спойлерить исход («во вратаря», «по центру», «выше створа», «мимо»): описывай только замах, сам удар и полёт мяча, сохраняя интригу, а через 3–5 игровых секунд ставь точный исход отдельным событием: "goal" / "own_goal" (если забит), "save" (если спас вратарь), "miss" (если мимо/выше), "post" (если каркас ворот) или "tackle" (если заблокировали).
+• Если гола НЕТ (удар отбит вратарём, заблокирован, прошёл мимо, попал в штангу/перекладину) — ЗАПРЕЩЕНО писать в тексте «ГОЛ!», «мяч в сетке!», «счёт открыт», «1:0» и т.п. В самом событии "shot", "freekick", "penalty" или промежуточном "highlight" строго ЗАПРЕЩЕНО спойлерить исход («во вратаря», «по центру», «выше створа», «мимо», «ГОЛ!», счёт). Разделяй острый эпизод ПОШАГОВО (шаг 1–3 сек): 1) "shot" — ТОЛЬКО сам приём и удар («Оффор получает мяч и сразу же бьёт!»); 2) "highlight" — куда летит мяч («Мяч летит в верхний угол!»); 3) при острой развязке ещё "highlight" — бросок/реакция вратаря («Волков в броске, но не достаёт!» — без слова «ГОЛ!» и без счёта); 4) "goal" / "own_goal" / "save" / "miss" / "post" / "tackle" — чистый итог («ГОЛ! 4:0 «Рубин»!»). НИКОГДА не склеивай удар, полёт, бросок вратаря и «ГОЛ!» в одно сообщение!
 • Если мяч попал в ворота, но гол ОТМЕНЁН / НЕ ЗАСЧИТАН (офсайд, фол, игра рукой, отмена после VAR) — НИ В КОЕМ СЛУЧАЕ не ставь этому эпизоду "type": "goal" или "own_goal"! Оформляй такой эпизод через "shot" / "highlight" -> "var" / "offside" / "foul" и ПРЯМО и ОДНОЗНАЧНО пиши в тексте: «ГОЛ ОТМЕНЁН!» или «ГОЛ НЕ ЗАСЧИТАН!» с указанием причины и того, что счёт остался прежним (например: «Счёт остаётся 0:0!»).
 • Строгое соответствие счёта: во всех репликах ("goal", "halftime", "fulltime", "crowd", "tactical_note") называй ТОЛЬКО реальный счёт по уже случившимся событиям "goal"/"own_goal" и ТОЛЬКО их реальных авторов. Если голов не было — счёт 0:0, не выдумывай голы задним числом!
 
@@ -16096,7 +16096,7 @@ function computeLiveEventDelayMs(e: any, nx: any, settings: any) {
     } else if (e.type === "penalty" && ["shot", "goal", "own_goal", "save", "miss", "post"].includes(nx.type)) {
       const target = Math.round(3200 * suspenseScale);
       d = Math.max(d, clamp(target, 1900, 4600));
-    } else if ((e.type === "highlight" || e.type === "freekick" || e.type === "corner") && ["shot", "goal", "own_goal", "save", "miss", "post", "var", "offside", "penalty"].includes(nx.type) && dm <= 1.2) {
+    } else if ((e.type === "highlight" || e.type === "freekick" || e.type === "corner") && ["shot", "highlight", "goal", "own_goal", "save", "miss", "post", "var", "offside", "penalty"].includes(nx.type) && dm <= 1.2) {
       const target = Math.round(2300 * suspenseScale);
       d = Math.max(d, clamp(target, 1350, 3500));
     } else if (e.type === "foul" && (nx.type === "red" || nx.type === "penalty")) {
@@ -16153,6 +16153,402 @@ function resolveCoachOrStaff(ctx: any, rawName: string, teamHint: "home" | "away
     }
   }
   return null;
+}
+function splitAttackTextIntoPhases(rawText: string, gkNamesLower: string[]) {
+  const txt = String(rawText || "").trim();
+  if (!txt) return null;
+  const rawSentences: string[] = [];
+  const sentRe = /[^.!?\u2026]+(?:[.!?\u2026]+|$)/g;
+  let sm: RegExpExecArray | null;
+  while ((sm = sentRe.exec(txt)) !== null) {
+    const piece = sm[0].trim();
+    if (piece) rawSentences.push(piece);
+  }
+  if (!rawSentences.length) return null;
+
+  const isDisallowedOrStop = (s: string) =>
+    /(?:отмен|не\s+засчит|нет\s+гола|офсайд|вне\s+игры|проверя|вар(?![а-яё])|var(?![a-z])|флажок|свисток)/i.test(s);
+  const isGoalOut = (s: string) =>
+    !isDisallowedOrStop(s) &&
+    /(?:^|[^\wа-яё])(?:г+о+о*л+(?:[!.\s]|$)|мяч\s+(?:в\s+сетк|вонзается|влетает|в\s+ворот|пересекает\s+линию)|взятие\s+ворот|сч[её]т\s+открыт|открывает\s+сч[её]т|сравнивает\s+сч[её]т|удваивает\s+преимущество|делает\s+сч[её]т\s+\d+:\d+|выводит\s+[^.!?\n]{1,35}\s+впер[её]д|\b\d{1,2}\s*:\s*\d{1,2}\b)/i.test(s);
+  const isSaveMissPostOut = (s: string) =>
+    /(?:сейв|спасени[ея]|спас(?:ает)?\s+(?:ворота|команд)|вытаскива|переводит\s+на\s+угловой|париру|отби[лв]|отража|фиксиру|накрыва|в\s+руки\s+вратар|прямо\s+в\s+руки|щитком|штанга|перекладин|каркас\s+ворот|крестовин|мимо(?:\s+(?:ворот|створ|цели|стойки)|[!.\s]|$)|выше\s+(?:ворот|перекладины|створ)|рядом\s+со\s+штангой|внешнюю\s+сторону\s+сетки|за\s+лицевую|не\s+попадает\s+в\s+створ)/i.test(s);
+  const hasGkName = (s: string) => {
+    if (!gkNamesLower.length) return false;
+    const low = norm(s);
+    return gkNamesLower.some((g) => g.length >= 3 && low.includes(g));
+  };
+  const hasStrikeVerb = (s: string) =>
+    /(?:бь[её]т|пробива|выстрелива|удар|заряжает|стреляет|прикладыва|лупит|крутит|подсекает|замыкает|расстрелива|наносит|вылетает\s+один\s+на\s+один|вколачива|провер[яе]т\s+вратар)/i.test(s);
+  const hasBallFlightVerb = (s: string) =>
+    /(?:мяч|снаряд)\s+(?:летит|нес[её]тся|устремля|закручива|опускается|ныряет|свистит|стелется|идёт|взмыва)/i.test(s);
+  const isKeeperReact = (s: string) =>
+    !isGoalOut(s) &&
+    !isSaveMissPostOut(s) &&
+    (/(?:вратар|голкипер|кипер|в\s+броске|в\s+прыжке|в\s+шпагате|бросается|тянется|не\s+доста[её]т|не\s+дотягива|не\s+успева[ею]т|складывается|взглядом\s+провож|замер\s+на\s+ленточк|выбрасывает\s+рук|бессилен|отыгран)/i.test(s) ||
+      (hasGkName(s) && /(?:брос|прыж|тян|доста|успе|замер|провож|стоит|летит|вытян)/i.test(s)));
+  const isFlight = (s: string) =>
+    !isGoalOut(s) &&
+    !isSaveMissPostOut(s) &&
+    !isKeeperReact(s) &&
+    (hasBallFlightVerb(s) ||
+      (!hasStrikeVerb(s) && /(?:по\s+(?:высокой|крутой|уходящей)\s+дуге|в\s+(?:верхний|нижний|дальний|ближний)\s+угол|в\s+девятк|под\s+(?:перекладин|штангу|крестовин))/i.test(s)));
+  const isStrike = (s: string) =>
+    !isGoalOut(s) &&
+    !isSaveMissPostOut(s) &&
+    !isKeeperReact(s) &&
+    !hasBallFlightVerb(s) &&
+    hasStrikeVerb(s);
+
+  const classify = (s: string): "strike" | "flight" | "keeper" | "outcome" | "other" => {
+    if (isGoalOut(s) || isSaveMissPostOut(s)) return "outcome";
+    if (isKeeperReact(s)) return "keeper";
+    if (isFlight(s)) return "flight";
+    if (isStrike(s)) return "strike";
+    return "other";
+  };
+
+  const ensurePunct = (s: string, cap = false) => {
+    let r = s.trim();
+    if (!r) return r;
+    if (cap) r = r.charAt(0).toUpperCase() + r.slice(1);
+    if (!/[.!?\u2026]$/.test(r)) r += "!";
+    return r;
+  };
+
+  const segments: string[] = [];
+  for (const rawS of rawSentences) {
+    // Optionally break comma-joined "...бьёт, мяч летит..., Волков в броске..." into sentence clauses
+    const commaExpanded: string[] = [];
+    const commaFlightRe = /^(.*?(?:бь[её]т|пробива|выстрелива|удар|заряжает|стреляет|прикладыва|лупит|замыкает|наносит)[^,]*?),\s+((?:мяч|снаряд)\s+(?:летит|нес[её]тся|устремля|закручива|опускается|ныряет|свистит|стелется|идёт|взмыва).*)$/i;
+    const cm = commaFlightRe.exec(rawS);
+    if (cm) {
+      commaExpanded.push(ensurePunct(cm[1], false), ensurePunct(cm[2], true));
+    } else {
+      commaExpanded.push(rawS);
+    }
+
+    for (const s of commaExpanded) {
+      const dashParts = s.split(/\s+(?:—|–|;)\s+/);
+      if (dashParts.length >= 2) {
+        let splitDone = false;
+        const candidateParts: string[] = [];
+        let prevKind = "";
+        for (let k = 0; k < dashParts.length; k++) {
+          const part = dashParts[k].trim();
+          if (!part) continue;
+          const kind = classify(part);
+          if (k === 0) {
+            candidateParts.push(part);
+            prevKind = kind;
+          } else if (kind !== "other" && prevKind !== "other" && kind !== prevKind) {
+            splitDone = true;
+            candidateParts[candidateParts.length - 1] = ensurePunct(candidateParts[candidateParts.length - 1], false);
+            candidateParts.push(ensurePunct(part, true));
+            prevKind = kind;
+          } else {
+            candidateParts[candidateParts.length - 1] += ` — ${part}`;
+          }
+        }
+        if (splitDone && candidateParts.length > 1) {
+          for (const cp of candidateParts) segments.push(cp);
+          continue;
+        }
+      }
+      segments.push(s);
+    }
+  }
+
+  const strike: string[] = [];
+  const flight: string[] = [];
+  const keeper: string[] = [];
+  const outcome: string[] = [];
+
+  let phaseOrder = 0; // 0: start/strike, 1: flight, 2: keeper, 3: outcome
+  for (const seg of segments) {
+    const kind = classify(seg);
+    if (kind === "outcome") {
+      phaseOrder = 3;
+      outcome.push(seg);
+    } else if (kind === "keeper") {
+      if (phaseOrder >= 3) {
+        outcome.push(seg);
+      } else {
+        phaseOrder = 2;
+        keeper.push(seg);
+      }
+    } else if (kind === "flight") {
+      if (phaseOrder >= 3) {
+        outcome.push(seg);
+      } else if (phaseOrder >= 2) {
+        keeper.push(seg);
+      } else {
+        phaseOrder = 1;
+        flight.push(seg);
+      }
+    } else if (kind === "strike") {
+      if (phaseOrder >= 3) {
+        outcome.push(seg);
+      } else if (phaseOrder === 0) {
+        strike.push(seg);
+      } else if (phaseOrder === 1) {
+        flight.push(seg);
+      } else {
+        keeper.push(seg);
+      }
+    } else {
+      if (phaseOrder === 3) outcome.push(seg);
+      else if (phaseOrder === 2) keeper.push(seg);
+      else if (phaseOrder === 1) flight.push(seg);
+      else strike.push(seg);
+    }
+  }
+
+  return { strike, flight, keeper, outcome };
+}
+
+function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number, totalMin: number, breakMins: number[]) {
+  if (!Array.isArray(out) || !out.length) return out;
+  const gkNamesSet = new Set<string>();
+  if (ctx?.pos && ctx?.names) {
+    for (const [pid, posVal] of Object.entries(ctx.pos)) {
+      if (posVal === "ВР") {
+        const full = String(ctx.names[pid] || "").trim();
+        if (full) {
+          gkNamesSet.add(norm(full));
+          for (const part of full.split(/\s+/)) {
+            if (part.length >= 3) gkNamesSet.add(norm(part));
+          }
+        }
+      }
+    }
+  }
+  const gkNamesLower = [...gkNamesSet];
+  const minAllowedSec = a > 0 ? a * 60 : -20 * 60;
+  const maxAllowedMin = (breakMins.includes(b) || b >= totalMin) ? b + 9 : b + 2;
+  const maxAllowedSec = maxAllowedMin * 60 + 55;
+  const tOf = (e: any) => (Number(e?.min) || 0) * 60 + (Number(e?.sec) || 0);
+  const setT = (e: any, rawT: number) => {
+    const t = clamp(Math.round(rawT), minAllowedSec, maxAllowedSec);
+    e.min = Math.floor(t / 60);
+    e.sec = ((t % 60) + 60) % 60;
+  };
+  const RESOLUTION_SET = new Set(["goal", "own_goal", "save", "miss", "post", "tackle", "offside", "var"]);
+  const GOAL_RESOLUTION_SET = new Set(["goal", "own_goal", "offside", "var"]);
+  const OUTCOME_TYPES = new Set(["goal", "own_goal", "save", "miss", "post"]);
+  const isStopWord = (s: string) => /(?:отмен|не\s+засчит|офсайд|вар(?![а-яё])|var(?![a-z])|флажок|проверя)/i.test(s || "");
+
+  let arr = out;
+  for (let i = 0; i < arr.length; i++) {
+    const cur = arr[i];
+    if (!cur || cur.min < 0) continue;
+
+    if (cur.type === "shot") {
+      const tCur = tOf(cur);
+      let resIdx = -1;
+      let hasGoalRes = false;
+      let hasHlBetween = false;
+      for (let j = i + 1; j < arr.length; j++) {
+        const nx = arr[j];
+        if (tOf(nx) - tCur > 45 || nx.type === "shot" || nx.type === "kickoff") break;
+        if (nx.type === "highlight") hasHlBetween = true;
+        if (RESOLUTION_SET.has(nx.type) || nx.disallowedGoal) {
+          resIdx = j;
+          hasGoalRes = GOAL_RESOLUTION_SET.has(nx.type) || !!nx.disallowedGoal;
+          break;
+        }
+      }
+      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower);
+      if (!phases) continue;
+      // Preserve phantom-goal detection in normalizeEvents when LLM claimed a goal inside shot without any goal/disallowedGoal event
+      const hasOutcome = phases.outcome.length > 0;
+      if (hasOutcome && !hasGoalRes && resIdx < 0 && /(?:г+о+о*л+[!]|мяч\s+(?:в\s+сетке|в\s+воротах))/i.test(phases.outcome.join(" "))) {
+        continue;
+      }
+      if (phases.strike.length > 0 && (phases.flight.length > 0 || phases.keeper.length > 0 || (hasOutcome && resIdx >= 0))) {
+        cur.text = phases.strike.join(" ");
+        const beats: any[] = [];
+        if (!hasHlBetween) {
+          if (phases.flight.length > 0) {
+            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.flight.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) });
+          }
+          if (phases.keeper.length > 0) {
+            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.keeper.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) });
+          }
+        }
+        if (beats.length > 0) {
+          const nextEv = arr[i + 1];
+          const neededSpan = beats.length + 1;
+          if (nextEv && nextEv.min >= 0) {
+            const curGap = tOf(nextEv) - tCur;
+            if (curGap < neededSpan * 2) {
+              const wantShift = neededSpan * 2 - curGap;
+              const lastT = tOf(arr[arr.length - 1]);
+              const shift = Math.max(0, Math.min(wantShift, maxAllowedSec - lastT));
+              if (shift > 0) {
+                for (let j = i + 1; j < arr.length; j++) setT(arr[j], tOf(arr[j]) + shift);
+              }
+            }
+            const avail = Math.max(0, tOf(nextEv) - tCur);
+            for (let k = 0; k < beats.length; k++) {
+              const dt = avail >= beats.length + 1
+                ? Math.round(((k + 1) * avail) / (beats.length + 1))
+                : Math.min(avail, k + 1);
+              setT(beats[k], tCur + dt);
+            }
+          } else {
+            for (let k = 0; k < beats.length; k++) setT(beats[k], tCur + (k + 1) * 2);
+          }
+          arr.splice(i + 1, 0, ...beats);
+          i += beats.length;
+        }
+      } else if (hasOutcome && resIdx >= 0 && (phases.flight.length > 0 || phases.keeper.length > 0)) {
+        cur.text = [...phases.flight, ...phases.keeper].join(" ");
+      }
+      continue;
+    }
+
+    if (cur.type === "highlight" && !cur.disallowedGoal && !isStopWord(cur.text)) {
+      const tCur = tOf(cur);
+      const hasFollowRes = arr.slice(i + 1).some((nx) => tOf(nx) - tCur <= 35 && (RESOLUTION_SET.has(nx.type) || nx.disallowedGoal));
+      if (!hasFollowRes) continue;
+      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower);
+      if (!phases) continue;
+      const preOnly = [...phases.strike, ...phases.flight];
+      if (phases.flight.length > 0 && phases.keeper.length > 0) {
+        cur.text = phases.flight.join(" ");
+        const keeperEv: any = { min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.keeper.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) };
+        const nextEv = arr[i + 1];
+        if (nextEv && nextEv.min >= 0) {
+          const gap = tOf(nextEv) - tCur;
+          if (gap < 4) {
+            const lastT = tOf(arr[arr.length - 1]);
+            const shift = Math.max(0, Math.min(4 - gap, maxAllowedSec - lastT));
+            if (shift > 0) {
+              for (let j = i + 1; j < arr.length; j++) setT(arr[j], tOf(arr[j]) + shift);
+            }
+          }
+          const avail = Math.max(0, tOf(nextEv) - tCur);
+          setT(keeperEv, tCur + (avail >= 2 ? Math.floor(avail / 2) : avail));
+        } else {
+          setT(keeperEv, tCur + 2);
+        }
+        arr.splice(i + 1, 0, keeperEv);
+        i += 1;
+      } else if (phases.outcome.length > 0 && (preOnly.length > 0 || phases.keeper.length > 0)) {
+        cur.text = [...preOnly, ...phases.keeper].join(" ");
+      }
+      continue;
+    }
+
+    if (OUTCOME_TYPES.has(cur.type) && !cur.disallowedGoal && !isStopWord(cur.text)) {
+      const tCur = tOf(cur);
+      let hadVarRecently = false;
+      let recentShotIdx = -1;
+      for (let j = i - 1; j >= 0; j--) {
+        const pv = arr[j];
+        if (pv.min < 0 || tCur - tOf(pv) > 45 || pv.type === "kickoff" || pv.type === "halftime") break;
+        if (pv.type === "var" || pv.varPause) { hadVarRecently = true; break; }
+        if (recentShotIdx < 0 && OUTCOME_TYPES.has(pv.type)) break;
+        if ((pv.type === "shot" || pv.type === "penalty") && tCur - tOf(pv) <= 30) {
+          recentShotIdx = j;
+          break;
+        }
+      }
+      if (hadVarRecently) continue;
+      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower);
+      if (!phases || phases.outcome.length === 0) continue;
+      const hasPreBeats = phases.strike.length > 0 || phases.flight.length > 0 || phases.keeper.length > 0;
+      if (!hasPreBeats) continue;
+
+      let existingHlCount = 0;
+      const scanStart = recentShotIdx >= 0 ? recentShotIdx + 1 : Math.max(0, i - 3);
+      for (let j = scanStart; j < i; j++) {
+        if (arr[j]?.type === "highlight" && tCur - tOf(arr[j]) <= 25) existingHlCount++;
+      }
+
+      const preBeats: any[] = [];
+      if (recentShotIdx < 0 && phases.strike.length > 0) {
+        const attackTeam = cur.type === "save"
+          ? (cur.team === "home" ? "away" : cur.team === "away" ? "home" : "none")
+          : cur.team;
+        let shotPids: any[] = [];
+        let shotPlayers: any[] = [];
+        if (cur.type === "save") {
+          if (cur.pids?.[1]) {
+            shotPids = [cur.pids[1]];
+            shotPlayers = cur.players?.[1] ? [cur.players[1]] : [];
+          }
+        } else if (cur.type !== "own_goal") {
+          if (cur.pids?.[0]) {
+            shotPids = [cur.pids[0]];
+            shotPlayers = cur.players?.[0] ? [cur.players[0]] : [];
+          }
+        }
+        preBeats.push({
+          min: cur.min,
+          sec: cur.sec,
+          team: attackTeam,
+          type: "shot",
+          players: shotPlayers,
+          pids: shotPids,
+          xg: 0.14,
+          text: phases.strike.join(" "),
+          ...(cur.speaker ? { speaker: cur.speaker } : {})
+        });
+      }
+      const hlTeam = cur.type === "save"
+        ? (cur.team === "home" ? "away" : cur.team === "away" ? "home" : "none")
+        : cur.team;
+      if (phases.flight.length > 0 && existingHlCount === 0) {
+        preBeats.push({ min: cur.min, sec: cur.sec, team: hlTeam, type: "highlight", players: [], pids: [], text: phases.flight.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) });
+      }
+      if (phases.keeper.length > 0 && existingHlCount < 2) {
+        preBeats.push({ min: cur.min, sec: cur.sec, team: hlTeam, type: "highlight", players: [], pids: [], text: phases.keeper.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) });
+      }
+
+      cur.text = phases.outcome.join(" ");
+
+      if (preBeats.length > 0) {
+        const prevEv = i > 0 ? arr[i - 1] : null;
+        const tPrev = prevEv && prevEv.min >= 0 ? tOf(prevEv) : minAllowedSec - 1;
+        const desiredGap = preBeats.length * 2;
+        if (tCur - desiredGap > tPrev) {
+          for (let k = 0; k < preBeats.length; k++) {
+            setT(preBeats[k], tCur - (preBeats.length - k) * 2);
+          }
+        } else {
+          const startT = Math.max(minAllowedSec, tPrev + 1);
+          const reqCurT = startT + preBeats.length * 2;
+          if (reqCurT > tCur) {
+            const lastT = tOf(arr[arr.length - 1]);
+            const shift = Math.max(0, Math.min(reqCurT - tCur, maxAllowedSec - lastT));
+            if (shift > 0) {
+              for (let j = i; j < arr.length; j++) setT(arr[j], tOf(arr[j]) + shift);
+            }
+          }
+          const updatedCurT = tOf(cur);
+          const span = Math.max(0, updatedCurT - startT);
+          for (let k = 0; k < preBeats.length; k++) {
+            const dt = span >= preBeats.length
+              ? Math.floor((k * span) / preBeats.length)
+              : Math.min(span, k);
+            setT(preBeats[k], startT + dt);
+          }
+        }
+        arr.splice(i, 0, ...preBeats);
+        i += preBeats.length;
+      }
+    }
+  }
+
+  for (let i = 1; i < arr.length; i++) {
+    if (arr[i].min < 0 || arr[i - 1].min < 0) continue;
+    if (tOf(arr[i]) < tOf(arr[i - 1])) {
+      setT(arr[i], tOf(arr[i - 1]));
+    }
+  }
+  return arr;
 }
 var CRITICAL_EVENT_TYPES = /* @__PURE__ */ new Set(["goal", "own_goal", "red", "penalty", "var"]);
 function normalizeEvents(raw, a, b, ctx, prev, minEv = 3, opts?: { strictLegionSub?: boolean }) {
@@ -16614,6 +17010,10 @@ function normalizeEvents(raw, a, b, ctx, prev, minEv = 3, opts?: { strictLegionS
       }
     }
   }
+  // Split bundled shot/flight/keeper/outcome commentary into sequential live beats (shot -> highlight(flight) -> highlight(keeper) -> outcome)
+  if (minEv > 0 && out.length > 0) {
+    out = splitAndSanitizeAttackEvents(out, ctx, a, b, totalMin, breakMins);
+  }
   // Check for goal-scored commentary inside non-goal events without an accompanying goal/cancellation
   if (minEv > 0) {
     const goalClaimRe = /(?:^|[^\wа-яё])г+о+о*л+[!]|(?:мяч\s+(?:в\s+сетке|вонзается\s+в\s+сетку|влетает\s+в\s+сетку|в\s+воротах|пересекает\s+линию\s+ворот)|открывает\s+сч[её]т|сравнивает\s+сч[её]т|удваивает\s+преимущество|делает\s+сч[её]т\s+\d+:\d+|выводит\s+[^.!?\n]{1,40}\s+впер[её]д)/i;
@@ -16971,7 +17371,8 @@ function fakePeriod(a, b, ctx, prev) {
       const sh = (bonusShooters.length && R() < 0.38) ? pick(bonusShooters) : pick(fieldP);
       const gk = Q.find((p) => ctx.pos[p] === "ВР") || null;
       const x = +(0.04 + R() * 0.25 * Math.max(0.75, Math.min(1.3, 1 + tierGap * 0.07))).toFixed(2);
-      push(m, 20, s, "shot", [sh], pickFallbackAttackEventText("shot", { p1: ctx.names[sh], tName: ctx.sides[s].name, oppName: ctx.sides[o].name, rVal: R() }), { xg: x });
+      push(m, 16, s, "shot", [sh], pickFallbackAttackEventText("shot", { p1: ctx.names[sh], tName: ctx.sides[s].name, oppName: ctx.sides[o].name, rVal: R() }), { xg: x });
+      push(m, 19, s, "highlight", [], pickFallbackAttackEventText("flight", { rVal: R() }));
       const q2 = R();
       const leadMarginS = (s === "home" ? score[0] - score[1] : score[1] - score[0]);
       const blowoutDamp = leadMarginS >= 7 ? 0.14 : leadMarginS >= 5 ? 0.35 : 1;
@@ -16980,14 +17381,20 @@ function fakePeriod(a, b, ctx, prev) {
         const nextSc = `${score[0] + (s === "home" ? 1 : 0)}:${score[1] + (s === "away" ? 1 : 0)}`;
         const assistPid = p2 !== sh ? p2 : (p1 !== sh ? p1 : null);
         const gPlayers = assistPid ? [sh, assistPid] : [sh];
-        push(m, 24, s, "goal", gPlayers, pickFallbackAttackEventText("goal", { p1: ctx.names[sh], p2: gk ? ctx.names[gk] : null, tName: ctx.sides[s].name, scoreText: nextSc, rVal: R() }));
-        if (isGoldenGoalMode) { goldenGoalScored = true; goldenGoalMin = m; goldenGoalSec = 24; break; }
+        push(m, 22, s, "highlight", [], pickFallbackAttackEventText("keeper_goal_react", { p1: gk ? ctx.names[gk] : "", rVal: R() }));
+        push(m, 25, s, "goal", gPlayers, pickFallbackAttackEventText("goal", { p1: ctx.names[sh], p2: gk ? ctx.names[gk] : null, tName: ctx.sides[s].name, scoreText: nextSc, rVal: R() }));
+        if (isGoldenGoalMode) { goldenGoalScored = true; goldenGoalMin = m; goldenGoalSec = 25; break; }
       } else if (q2 < 0.58 && gk) {
-        push(m, 24, o, "save", [gk, sh], pickFallbackAttackEventText("save", { p1: ctx.names[gk], p2: ctx.names[sh], rVal: R() }));
+        push(m, 22, s, "highlight", [], pickFallbackAttackEventText("keeper_save_react", { p1: ctx.names[gk], rVal: R() }));
+        push(m, 25, o, "save", [gk, sh], pickFallbackAttackEventText("save", { p1: ctx.names[gk], p2: ctx.names[sh], rVal: R() }));
       } else if (q2 < 0.67) {
-        push(m, 24, s, "post", [sh], pickFallbackAttackEventText("post", { p1: ctx.names[sh], p2: gk ? ctx.names[gk] : null, rVal: R() }));
+        push(m, 22, s, "highlight", [], pickFallbackAttackEventText("keeper_watch_react", { p1: gk ? ctx.names[gk] : "", rVal: R() }));
+        push(m, 25, s, "post", [sh], pickFallbackAttackEventText("post", { p1: ctx.names[sh], p2: gk ? ctx.names[gk] : null, rVal: R() }));
       } else {
-        push(m, 24, s, "miss", [sh], pickFallbackAttackEventText("miss", { p1: ctx.names[sh], p2: gk ? ctx.names[gk] : null, rVal: R() }));
+        if (R() < 0.45) {
+          push(m, 22, s, "highlight", [], pickFallbackAttackEventText("keeper_watch_react", { p1: gk ? ctx.names[gk] : "", rVal: R() }));
+        }
+        push(m, 25, s, "miss", [sh], pickFallbackAttackEventText("miss", { p1: ctx.names[sh], p2: gk ? ctx.names[gk] : null, rVal: R() }));
       }
     } else if (r < 0.31) {
       // Realistic fouls: mostly light routine fouls with NO card (~82-85%), occasional verbal warning, ~14-18% yellow, genuinely rare red
@@ -17066,15 +17473,18 @@ function fakePeriod(a, b, ctx, prev) {
           const gk = Q.find((p) => ctx.pos[p] === "ВР") || null;
           push(m, 14, o, "foul", [def, att], `${defN} сбивает ${attAcc} в штрафной площади — ${refN} находился рядом и без колебаний указывает на точку!`);
           push(m + 1, 10, s, "penalty", [penTaker], `ПЕНАЛЬТИ в ворота ${oppClubGen}! ${penN} забирает мяч и готовится к удару.`);
-          push(m + 1, 45, s, "shot", [penTaker], `${penN} ставит мяч на одиннадцатиметровую отметку... короткий разбег — мощный удар в угол!`, { xg: 0.76 });
+          push(m + 1, 42, s, "shot", [penTaker], `${penN} ставит мяч на одиннадцатиметровую отметку... короткий разбег — мощный удар!`, { xg: 0.76 });
+          push(m + 1, 45, s, "highlight", [], pickFallbackAttackEventText("flight", { rVal: R() }));
           if (R() < 0.76 && score[0] + score[1] < 15) {
             const nextSc = `${score[0] + (s === "home" ? 1 : 0)}:${score[1] + (s === "away" ? 1 : 0)}`;
-            push(m + 1, 49, s, "goal", [penTaker], `ГОЛ! ${penN} хладнокровно реализует пенальти — ${nextSc}!`);
-            if (isGoldenGoalMode) { goldenGoalScored = true; goldenGoalMin = m + 1; goldenGoalSec = 49; break; }
+            push(m + 1, 48, s, "highlight", [], pickFallbackAttackEventText("keeper_goal_react", { p1: gk ? ctx.names[gk] : "", rVal: R() }));
+            push(m + 1, 51, s, "goal", [penTaker], `ГОЛ! ${penN} хладнокровно реализует пенальти — ${nextSc}!`);
+            if (isGoldenGoalMode) { goldenGoalScored = true; goldenGoalMin = m + 1; goldenGoalSec = 51; break; }
           } else if (gk) {
-            push(m + 1, 49, o, "save", [gk, penTaker], `${ctx.names[gk]} угадывает направление и вытаскивает пенальти! Невероятный сейв!`);
+            push(m + 1, 48, s, "highlight", [], pickFallbackAttackEventText("keeper_save_react", { p1: ctx.names[gk], rVal: R() }));
+            push(m + 1, 51, o, "save", [gk, penTaker], `${ctx.names[gk]} угадывает направление и вытаскивает пенальти! Невероятный сейв!`);
           } else {
-            push(m + 1, 49, s, "miss", [penTaker], `${penN} бьёт с точки мимо створа — упущен идеальный шанс!`);
+            push(m + 1, 51, s, "miss", [penTaker], `${penN} бьёт с точки мимо створа — упущен идеальный шанс!`);
           }
           m += 1;
         } else {
@@ -17120,16 +17530,19 @@ function fakePeriod(a, b, ctx, prev) {
           const penTaker = onPitchTaker("penalty") || att;
           const penN = ctx.names[penTaker];
           push(m + 2, 20, s, "penalty", [penTaker], `После просмотра назначен ПЕНАЛЬТИ в ворота ${oppClubGen}! К мячу подходит ${penN} — напряжение на стадионе предельное!`);
-          push(m + 2, 48, s, "shot", [penTaker], `${penN} ставит мяч на точку, короткая пауза... разбег и резкий удар в угол!`, { xg: 0.76 });
+          push(m + 2, 44, s, "shot", [penTaker], `${penN} ставит мяч на точку, короткая пауза... разбег и резкий удар!`, { xg: 0.76 });
+          push(m + 2, 47, s, "highlight", [], pickFallbackAttackEventText("flight", { rVal: R() }));
           const gk = Q.find((p) => ctx.pos[p] === "ВР") || null;
           if (R() < 0.76 && score[0] + score[1] < 15) {
             const nextSc = `${score[0] + (s === "home" ? 1 : 0)}:${score[1] + (s === "away" ? 1 : 0)}`;
-            push(m + 2, 52, s, "goal", [penTaker], `ГОЛ! ${penN} хладнокровно реализует пенальти — ${nextSc}!`);
-            if (isGoldenGoalMode) { goldenGoalScored = true; goldenGoalMin = m + 2; goldenGoalSec = 52; break; }
+            push(m + 2, 50, s, "highlight", [], pickFallbackAttackEventText("keeper_goal_react", { p1: gk ? ctx.names[gk] : "", rVal: R() }));
+            push(m + 2, 53, s, "goal", [penTaker], `ГОЛ! ${penN} хладнокровно реализует пенальти — ${nextSc}!`);
+            if (isGoldenGoalMode) { goldenGoalScored = true; goldenGoalMin = m + 2; goldenGoalSec = 53; break; }
           } else if (gk) {
-            push(m + 2, 52, o, "save", [gk, penTaker], `${ctx.names[gk]} читает угол и тащит пенальти! Фантастическое спасение!`);
+            push(m + 2, 50, s, "highlight", [], pickFallbackAttackEventText("keeper_save_react", { p1: ctx.names[gk], rVal: R() }));
+            push(m + 2, 53, o, "save", [gk, penTaker], `${ctx.names[gk]} читает угол и тащит пенальти! Фантастическое спасение!`);
           } else {
-            push(m + 2, 52, s, "miss", [penTaker], `${penN} бьёт с точки выше перекладины!`);
+            push(m + 2, 53, s, "miss", [penTaker], `${penN} бьёт с точки выше перекладины!`);
           }
           m += 2;
         } else {
@@ -17270,12 +17683,15 @@ function fakePeriod(a, b, ctx, prev) {
         const gk = Q.find((p) => ctx.pos[p] === "ВР") || null;
         push(m, 22, s, "ref_error", [att, def], `СУДЕЙСКАЯ ОШИБКА! ${defN} чисто выбивает мяч в подкате, но ${refN} ошибочно указывает на точку в пользу ${sClubGen} — ${quoteErr(`на повторе касания ноги вообще не было, ВАР здесь нет и решение уже не отменить!`)}`);
         push(m, 34, s, "penalty", [penTaker], `Спорный ПЕНАЛЬТИ в ворота ${oClubGen}! Под гул трибун ${penN} подходит к одиннадцатиметровой отметке.`);
-        push(m, 48, s, "shot", [penTaker], `${penN} разбегается под свист гостевого сектора и пробивает в угол!`, { xg: 0.76 });
+        push(m, 45, s, "shot", [penTaker], `${penN} разбегается под свист гостевого сектора и пробивает по воротам!`, { xg: 0.76 });
+        push(m, 48, s, "highlight", [], pickFallbackAttackEventText("flight", { rVal: R() }));
         if (R() < 0.76 && score[0] + score[1] < 15) {
           const nextSc = `${score[0] + (s === "home" ? 1 : 0)}:${score[1] + (s === "away" ? 1 : 0)}`;
+          push(m, 51, s, "highlight", [], pickFallbackAttackEventText("keeper_goal_react", { p1: gk ? ctx.names[gk] : "", rVal: R() }));
           push(m, 54, s, "goal", [penTaker], `ГОЛ! ${penN} реализует спорный пенальти — ${nextSc}!`);
           if (isGoldenGoalMode) { goldenGoalScored = true; goldenGoalMin = m; goldenGoalSec = 54; break; }
         } else if (gk) {
+          push(m, 51, s, "highlight", [], pickFallbackAttackEventText("keeper_save_react", { p1: ctx.names[gk], rVal: R() }));
           push(m, 54, o, "save", [gk, penTaker], `${ctx.names[gk]} тащит этот спорный пенальти! Стадион взрывается рёвом!`);
         } else {
           push(m, 54, s, "miss", [penTaker], `${penN} бьёт мимо створа со спорного пенальти — справедливость восторжествовала!`);
