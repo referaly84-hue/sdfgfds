@@ -112,12 +112,14 @@ import {
   type AdServerContext,
 } from "./server_ads_predictions.ts";
 import {
+  AWAY_LOGISTICS_EVAL_GUIDE,
   ensureFixtureLogisticsAiImpact,
   getAwayLogisticsLockInfo,
   getAwayLogisticsMatchImpact,
   getClubAwayFixturesSummary,
   isAwayOrTravelFixture,
   registerAwayLogisticsRoutes,
+  saveFixtureLogisticsAiEvalFromMatch,
   type AwayLogisticsServerContext,
 } from "./server_away_logistics.ts";
 import {
@@ -1470,9 +1472,87 @@ function computeMatchRatings(match, fixture, homeName, awayName) {
   );
   return ratings;
 }
+function mergeMatchRatingsResult(baseRatings: any[], res: any) {
+  const items = Array.isArray(res) ? res : (Array.isArray(res?.ratings) ? res.ratings : []);
+  const byId = new Map<string, any>();
+  const byName = new Map<string, any>();
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    const rid = String(it.id || it.playerId || it.pid || "").trim();
+    const rname = String(it.name || it.player || "").trim().toLowerCase();
+    if (rid) byId.set(rid, it);
+    if (rname) byName.set(rname, it);
+  }
+
+  let aiApplied = 0;
+  const merged = baseRatings.map((base) => {
+    const hit = byId.get(String(base.playerId)) || byName.get(String(base.name || "").trim().toLowerCase());
+    const rawVal = hit ? Number(hit.rating ?? hit.score) : NaN;
+    if (Number.isFinite(rawVal) && rawVal >= 1 && rawVal <= 10.5) {
+      aiApplied++;
+      const clamped = +clamp(rawVal, 4.0, 10.0).toFixed(1);
+      const note = String(hit.note || hit.reason || "").trim().slice(0, 140);
+      return {
+        ...base,
+        rating: clamped,
+        ...(note ? { reason: note } : {}),
+        source: "ai"
+      };
+    }
+    return base;
+  });
+
+  const aiMotmRaw = String(res?.motmId || res?.motm_id || "").trim();
+  const byNameMotm = !aiMotmRaw && res?.motmName
+    ? merged.find((x) => String(x.name || "").trim().toLowerCase() === String(res.motmName).trim().toLowerCase())?.playerId
+    : null;
+  const resolvedMotmCandidate = aiMotmRaw
+    ? (merged.find((x) => String(x.playerId) === aiMotmRaw || String(x.name || "").trim().toLowerCase() === aiMotmRaw.toLowerCase())?.playerId || null)
+    : (byNameMotm || null);
+  const aiMotmId = resolvedMotmCandidate ? String(resolvedMotmCandidate) : null;
+
+  const rawMi = res?.motmInterview && typeof res.motmInterview === "object" ? res.motmInterview : null;
+  const rawMiQa = normalizeQaList(rawMi?.qa, 1, 3);
+  const rawMiQuote = rawMiQa[0]?.answer || stripOuterQuotes(String(rawMi?.quote || "")).slice(0, 600);
+  const aiMotmInterview = rawMi && (rawMiQa.length > 0 || rawMiQuote.length >= 12)
+    ? {
+        headline: stripOuterQuotes(String(rawMi.headline || "")).slice(0, 160),
+        quote: rawMiQuote,
+        qa: rawMiQa,
+        tacticsComment: "",
+        mood: String(rawMi.mood || "blunt").slice(0, 32)
+      }
+    : null;
+
+  merged.sort((a, b) =>
+    b.rating - a.rating ||
+    (aiMotmId ? ((String(b.playerId) === aiMotmId ? 1 : 0) - (String(a.playerId) === aiMotmId ? 1 : 0)) : 0) ||
+    b.goals - a.goals ||
+    b.assists - a.assists ||
+    b.saves - a.saves ||
+    b.tackles - a.tackles ||
+    b.min - a.min
+  );
+
+  return {
+    ratings: merged,
+    source: aiApplied > 0 ? "ai" : "formula",
+    aiMotmId,
+    aiMotmInterview
+  };
+}
 async function computeMatchRatingsWithAI(match, fixture, homeName, awayName) {
   const baseRatings = computeMatchRatings(match, fixture, homeName, awayName);
-  if (!baseRatings.length || !hasLLM()) {
+  if (!baseRatings.length) {
+    return { ratings: baseRatings, source: "formula", aiMotmId: null };
+  }
+  if (match?.aiMatchRatings && Array.isArray(match.aiMatchRatings.ratings) && match.aiMatchRatings.ratings.length > 0) {
+    const precomputed = mergeMatchRatingsResult(baseRatings, match.aiMatchRatings);
+    if (precomputed.source === "ai") {
+      return precomputed;
+    }
+  }
+  if (!hasLLM()) {
     return { ratings: baseRatings, source: "formula", aiMotmId: null };
   }
   const ctx = match?.ctx || {};
@@ -1568,66 +1648,7 @@ ${playerLines.join("\n")}`;
     const res: any = await aiCtx.run({ ai: true, calls: 0, cap: 2 }, async () =>
       llmJSON(sys, user, { task: "match-ratings", temp: 0.4, max: 4200 })
     );
-    const items = Array.isArray(res) ? res : (Array.isArray(res?.ratings) ? res.ratings : []);
-    const byId = new Map<string, any>();
-    const byName = new Map<string, any>();
-    for (const it of items) {
-      if (!it || typeof it !== "object") continue;
-      const rid = String(it.id || it.playerId || it.pid || "").trim();
-      const rname = String(it.name || "").trim().toLowerCase();
-      if (rid) byId.set(rid, it);
-      if (rname) byName.set(rname, it);
-    }
-
-    let aiApplied = 0;
-    const merged = baseRatings.map((base) => {
-      const hit = byId.get(String(base.playerId)) || byName.get(String(base.name || "").trim().toLowerCase());
-      const rawVal = hit ? Number(hit.rating ?? hit.score) : NaN;
-      if (Number.isFinite(rawVal) && rawVal >= 1 && rawVal <= 10.5) {
-        aiApplied++;
-        const clamped = +clamp(rawVal, 4.0, 10.0).toFixed(1);
-        const note = String(hit.note || hit.reason || "").trim().slice(0, 140);
-        return {
-          ...base,
-          rating: clamped,
-          ...(note ? { reason: note } : {}),
-          source: "ai"
-        };
-      }
-      return base;
-    });
-
-    const aiMotmRaw = String(res?.motmId || "").trim();
-    const aiMotmId = merged.some((x) => String(x.playerId) === aiMotmRaw) ? aiMotmRaw : null;
-    const rawMi = res?.motmInterview && typeof res.motmInterview === "object" ? res.motmInterview : null;
-    const rawMiQa = normalizeQaList(rawMi?.qa, 1, 3);
-    const rawMiQuote = rawMiQa[0]?.answer || stripOuterQuotes(String(rawMi?.quote || "")).slice(0, 600);
-    const aiMotmInterview = rawMi && (rawMiQa.length > 0 || rawMiQuote.length >= 12)
-      ? {
-          headline: stripOuterQuotes(String(rawMi.headline || "")).slice(0, 160),
-          quote: rawMiQuote,
-          qa: rawMiQa,
-          tacticsComment: "",
-          mood: String(rawMi.mood || "blunt").slice(0, 32)
-        }
-      : null;
-
-    merged.sort((a, b) =>
-      b.rating - a.rating ||
-      (aiMotmId ? ((String(b.playerId) === aiMotmId ? 1 : 0) - (String(a.playerId) === aiMotmId ? 1 : 0)) : 0) ||
-      b.goals - a.goals ||
-      b.assists - a.assists ||
-      b.saves - a.saves ||
-      b.tackles - a.tackles ||
-      b.min - a.min
-    );
-
-    return {
-      ratings: merged,
-      source: aiApplied > 0 ? "ai" : "formula",
-      aiMotmId,
-      aiMotmInterview
-    };
+    return mergeMatchRatingsResult(baseRatings, res);
   } catch (e: any) {
     console.error("ИИ-оценки матча не получены, использован запасной расчёт:", e?.message || e);
     return {
@@ -2414,6 +2435,140 @@ ${secondHalfEvLines.length ? secondHalfEvLines.join("\n") : "Второй тай
     console.warn("generateMatchInterviewsWithAI fallback:", e?.message || e);
   }
   return fallback;
+}
+function assembleMatchInterviewsFromParts(params: {
+  fixture: any;
+  events: any[];
+  ctx: any;
+  part1?: any;
+  part2?: any;
+  ratingsData?: any;
+  finalScore?: [number, number];
+}) {
+  const f = params.fixture;
+  const events = params.events || [];
+  const ctx = params.ctx || {};
+  const homeName = sideDisplayName(f, "home");
+  const awayName = sideDisplayName(f, "away");
+  const coachHome = ctx?.coaches?.home?.coach || getCoachForTeam(f?.home);
+  const coachAway = ctx?.coaches?.away?.coach || getCoachForTeam(f?.away);
+  const [hg, ag] = params.finalScore || [Number(f?.hg ?? f?.final?.[0] ?? 0), Number(f?.ag ?? f?.final?.[1] ?? 0)];
+  const prelimStats = computeStats(events, ctx, { final: true });
+  const preliminaryRatingsRes = (params.ratingsData && Array.isArray(params.ratingsData.ratings) && params.ratingsData.ratings.length > 0)
+    ? mergeMatchRatingsResult(computeMatchRatings({ events, ctx, stats: prelimStats }, { ...f, hg, ag }, homeName, awayName), params.ratingsData)
+    : null;
+  const prelimMotm = getMatchMotm({
+    events,
+    ctx,
+    stats: prelimStats,
+    ...(preliminaryRatingsRes ? {
+      ratings: preliminaryRatingsRes.ratings,
+      aiMotmId: preliminaryRatingsRes.aiMotmId,
+      aiMotmInterview: preliminaryRatingsRes.aiMotmInterview
+    } : {})
+  }, { ...f, hg, ag }, homeName, awayName, coachHome, coachAway);
+
+  const fallback = buildFallbackMatchInterviews({
+    fixture: f,
+    events,
+    ctx,
+    homeName,
+    awayName,
+    coachHome,
+    coachAway,
+    motm: prelimMotm,
+    finalScore: [hg, ag]
+  });
+
+  const p1 = params.part1 && typeof params.part1 === "object" ? params.part1 : null;
+  const p2 = params.part2 && typeof params.part2 === "object" ? params.part2 : null;
+  const rd = params.ratingsData && typeof params.ratingsData === "object" ? params.ratingsData : null;
+
+  const applyQaBlock = (target: any, rawItem: any, minQ: number, maxQ: number): boolean => {
+    if (!target || rawItem == null) return false;
+    const rawList = Array.isArray(rawItem) ? rawItem : (Array.isArray(rawItem?.qa) ? rawItem.qa : null);
+    let qa = rawList ? normalizeQaList(rawList, minQ, maxQ) : [];
+    if (!qa.length && rawList && minQ > 1) qa = normalizeQaList(rawList, 1, maxQ);
+    if (qa.length) {
+      target.qa = qa;
+      target.quote = qa[0].answer;
+      return true;
+    }
+    const legacyStr = typeof rawItem === "string" ? rawItem : (rawItem?.quote || rawItem?.answer || "");
+    const s = stripOuterQuotes(String(legacyStr || "")).slice(0, 420).trim();
+    if (s.length >= 12) {
+      target.quote = s;
+      if (Array.isArray(target.qa) && target.qa.length) target.qa[0].answer = s;
+      return true;
+    }
+    return false;
+  };
+
+  let hasPart1Ai = false;
+  let hasPart2Ai = false;
+
+  if (p1) {
+    if (applyQaBlock(fallback.preMatch.home, p1.preMatchHome ?? p1.preMatch?.home, 1, 3)) hasPart1Ai = true;
+    if (applyQaBlock(fallback.preMatch.away, p1.preMatchAway ?? p1.preMatch?.away, 1, 3)) hasPart1Ai = true;
+
+    const idx = ctx?.names ? indexNames(ctx) : [];
+    for (const side of ["home", "away"] as const) {
+      const rawHt = side === "home"
+        ? (p1.halftimePlayerHome ?? p1.halftimeHome ?? p1.halftime?.home)
+        : (p1.halftimePlayerAway ?? p1.halftimeAway ?? p1.halftime?.away);
+      if (!rawHt) continue;
+      const candName = typeof rawHt === "object" && !Array.isArray(rawHt)
+        ? String(rawHt.playerName || rawHt.name || rawHt.player || "").trim()
+        : "";
+      if (candName && idx.length) {
+        const pid = resolve(idx, candName, side);
+        if (pid) {
+          const pObj = player(pid);
+          fallback.halftime[side].playerId = pid;
+          fallback.halftime[side].playerName = ctx?.names?.[pid] || pObj?.name || candName;
+          fallback.halftime[side].pos = ctx?.pos?.[pid] || pObj?.pos || fallback.halftime[side].pos;
+        }
+      }
+      if (applyQaBlock(fallback.halftime[side], rawHt, 2, 4)) hasPart1Ai = true;
+    }
+  }
+
+  if (p2) {
+    if (applyQaBlock(fallback.postMatch.home, p2.postMatchHome ?? p2.postMatch?.home, 1, 4)) hasPart2Ai = true;
+    if (applyQaBlock(fallback.postMatch.away, p2.postMatchAway ?? p2.postMatch?.away, 1, 4)) hasPart2Ai = true;
+  }
+
+  const miRaw = rd?.motmInterview || p2?.motmInterview || null;
+  if (fallback.motm && miRaw && typeof miRaw === "object") {
+    const mh = stripOuterQuotes(String(miRaw.headline || "")).slice(0, 160).trim();
+    if (mh.length >= 8) fallback.motm.headline = mh;
+    const mQa = normalizeQaList(miRaw.qa, 1, 3);
+    if (mQa.length) {
+      fallback.motm.qa = mQa;
+      fallback.motm.quote = mQa[0].answer;
+      hasPart2Ai = true;
+    } else {
+      const mq = stripOuterQuotes(String(miRaw.quote || "")).slice(0, 600).trim();
+      if (mq.length >= 12) {
+        fallback.motm.quote = mq;
+        hasPart2Ai = true;
+      }
+    }
+    fallback.motm.tacticsComment = "";
+    if (miRaw.mood) fallback.motm.mood = String(miRaw.mood).slice(0, 32);
+  }
+
+  if (hasPart1Ai || hasPart2Ai) {
+    fallback.source = "ai";
+  }
+
+  return {
+    interviews: fallback,
+    hasPart1Ai,
+    hasPart2Ai,
+    hasAnyAi: hasPart1Ai || hasPart2Ai,
+    preliminaryRatingsRes
+  };
 }
 var RU_AWARD_MONTHS = [
   "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
@@ -7798,7 +7953,10 @@ try {
   - ЖЁСТКИЙ ЛИМИТ: сумма голов обеих команд за весь матч НИКОГДА не должна превышать 15 (голы хозяев + голы гостей <= 15).
 
 ═══ 11. ФОРМАТ ВЫВОДА (ЕДИНЫЙ ДЛЯ ВСЕХ НЕЙРОСЕТЕЙ И ОБЕИХ ЧАСТЕЙ МАТЧА — ТОЛЬКО ВАЛИДНЫЙ JSON) ═══
-Матч генерируется по 2 частям (1-я часть: прематч + 1-й тайм до перерыва; 2-я часть: 2-й тайм до финального свистка и постматч). Любая модель/нейросеть получает один и тот же промпт и ОБЯЗАНА вернуть ИСКЛЮЧИТЕЛЬНО валидный JSON без вступительного текста, без тегов <think>, без завершающих реплик и без markdown-обёртки (\`\`\`json):
+Матч генерируется РОВНО за 2 связных запроса, как единая трансляция с ОДНИМ голосом и памятью:
+• 1-я часть: прематч + оценка выездной логистики (прямо здесь, без отдельного запроса!) + 1-й тайм до перерыва + предматчевые интервью тренеров и интервью игроков в перерыве + мостик преемственности ко 2-му тайму.
+• 2-я часть: прямое продолжение того же комментатора и того же матча (с учётом эффекта дороги во 2-м тайме, конспекта и интервью перерыва) + 2-й тайм до финального свистка + постматч (события 0.8, усталость, оценка судьи, послематчевые интервью тренеров, оценки всех игроков, лучший игрок матча и его флеш-интервью).
+Любая модель/нейросеть ОБЯЗАНА вернуть ИСКЛЮЧИТЕЛЬНО валидный JSON без вступительного текста, без тегов <think>, без завершающих реплик и без markdown-обёртки (\`\`\`json):
 {
   "events": [
     {
@@ -7810,12 +7968,23 @@ try {
       "speaker": "(опц.) Фамилия комментатора при дуэте комментаторов",
       "person": "(опц., только для тренера/штаба при yellow|red|verbal_warning) Точное Имя Фамилия из раздела 5; при этом players: []",
       "role": "(опц., только с person) head | staff",
-      "text": "Живой репортаж на русском языке (1–3 предложения с деталями эпизода, без ботовских клише)",
+      "text": "Живой репортаж на русском языке в едином стиле комментатора (1–3 предложения с деталями эпизода, без ботовских клише)",
       "xg": число 0.01..0.95 (для shot/penalty)
     }
   ],
   "state_at_end": {
     "chosen_scenario": "В 1-й части: выбранный тобой сценарий, темп и характер матча исходя из турнирных задач, тактики и игроков (1–2 фразы); во 2-й части — как сценарий развился или переломился",
+    "voice_continuity_note": "В 1-й части: краткая памятка интонации, комментаторских тем, сквозных сюжетных линий и нерва игры для продолжения во 2-м тайме тем же голосом (1–2 фразы)",
+    "away_logistics_eval": {
+      "away": {
+        "energyDelta": "целое -12..5 (ТОЛЬКО в 1-й части для выездных команд)",
+        "powerMod": "число -0.55..0.38",
+        "homeEdgeMitigation": "число 0.00..0.10",
+        "impactSummary": "1–2 живых предложения по-русски без % и баллов о том, как дорога и размещение повлияли на команду",
+        "firstHalfEffect": "кратко (до 15 слов) о вкате команды в 1-м тайме",
+        "secondHalfEffect": "кратко (до 15 слов) о запасе сил во 2-м тайме (70–90 мин)"
+      }
+    },
     "halftime_digest": [
       "Факт 1 (рисунок и зоны): какой рисунок игры сложился, кто владел инициативой, темпом и через какие фланги/зоны шли атаки",
       "Факт 2 (игроки): кто выделяется в этом отрезке/тайме (тащит, проваливается, «горит» на жёлтой карточке, уже «наелся»/подсел физически)",
@@ -7828,6 +7997,12 @@ try {
       "14' — Гол: Иванов с передачи Петрова (1:0)",
       "41' — ВАР отменил пенальти из-за симуляции"
     ],
+    "interviews_part1": {
+      "preMatchHome": [{ "question": "вопрос тренеру хозяев до матча", "answer": "живой ответ" }],
+      "preMatchAway": [{ "question": "вопрос тренеру гостей до матча", "answer": "живой ответ" }],
+      "halftimePlayerHome": { "playerName": "Точное Имя игрока хозяев из 1-го тайма", "qa": [{ "question": "вопрос строго по 1-му тайму", "answer": "ответ" }] },
+      "halftimePlayerAway": { "playerName": "Точное Имя игрока гостей из 1-го тайма", "qa": [{ "question": "вопрос строго по 1-му тайму", "answer": "ответ" }] }
+    },
     "energy_spent": {
       "Имя Фамилия игрока (ТОЛЬКО во 2-й части / концовке матча перед финальным свистком)": {
         "spent": "целое число 0..60 (% затраченной энергии за матч ПО ПРОДЕЛАННОЙ РАБОТЕ, а не по времени; ВР — 3..12%, спокойный защитник — 10..18%, активный полевой — 18..42%, выход на замену в конце — 3..14%)",
@@ -7837,6 +8012,19 @@ try {
     "referee_eval": {
       "rating": "оценка главному судье ЗА ЭТОТ МАТЧ от 5.0 до 9.5 (ТОЛЬКО во 2-й части / концовке матча; отличное судейство топ-матча: 8.2–8.9, ровный матч: 7.7–8.2, ошибки/потеря контроля: 5.5–7.1)",
       "summary": "коротко почему (1 предложение по ключевым решениям, дисциплине и ВАР)"
+    },
+    "interviews_post": {
+      "postMatchHome": [{ "question": "острый вопрос тренеру хозяев после матча", "answer": "живой ответ" }],
+      "postMatchAway": [{ "question": "острый вопрос тренеру гостей после матча", "answer": "живой ответ" }]
+    },
+    "ratings": [
+      { "id": "точный_playerId", "name": "Имя Фамилия", "rating": 7.4, "note": "4–8 слов за что оценка (ТОЛЬКО во 2-й части для всех игравших)" }
+    ],
+    "motmId": "playerId лучшего игрока матча (ТОЛЬКО во 2-й части)",
+    "motmInterview": {
+      "headline": "яркий нешаблонный заголовок флеш-интервью лучшего игрока",
+      "qa": [{ "question": "вопрос про эпизоды, эмоции, борьбу (НЕ про тактику!)", "answer": "живой ответ игрока" }],
+      "mood": "tense | irritated | proud | blunt | refusal | satisfied"
     }
   }
 }
@@ -15610,18 +15798,37 @@ ${refInfo()}
 
 `;
   if (ctx.awayLogistics?.away?.isAwayTravel || ctx.awayLogistics?.home?.isAwayTravel) {
+    const hl = ctx.awayLogistics?.home;
+    const al = ctx.awayLogistics?.away;
     u += `4.1. ВЫЕЗДНАЯ ЛОГИСТИКА И ДОРОГА К МАТЧУ:
 `;
-    if (ctx.awayLogistics?.home?.isAwayTravel && ctx.awayLogistics.home.promptSummary) {
-      u += `- ${H} (выезд на нейтральное поле): ${ctx.awayLogistics.home.promptSummary}
+    if (hl?.isAwayTravel && (hl.dossier || hl.promptSummary)) {
+      u += `- ${H} (выезд на нейтральное поле): ${mode !== "light" && a === 1 && !ctx.isExtraTimePhase ? (hl.dossier || hl.promptSummary) : (hl.promptSummary || hl.dossier)}
 `;
     }
-    if (ctx.awayLogistics?.away?.isAwayTravel && ctx.awayLogistics.away.promptSummary) {
-      u += `- ${A} (выезд на матч): ${ctx.awayLogistics.away.promptSummary}
+    if (al?.isAwayTravel && (al.dossier || al.promptSummary)) {
+      u += `- ${A} (выезд на матч): ${mode !== "light" && a === 1 && !ctx.isExtraTimePhase ? (al.dossier || al.promptSummary) : (al.promptSummary || al.dossier)}
 `;
     }
-    u += `- УЧИТЫВАЙ ОЦЕНКУ ЛОГИСТИКИ В ЭФИРЕ И ДИНАМИКЕ ТАЙМОВ: отражай фактические детали дороги и вывод по выезду в действиях игроков и комментаторском репортаже!
-
+    if (mode !== "light" && a === 1 && !ctx.isExtraTimePhase) {
+      u += `${AWAY_LOGISTICS_EVAL_GUIDE}
+- ОБЯЗАТЕЛЬНАЯ ОЦЕНКА ВЫЕЗДА ВМЕСТЕ С 1-М ТАЙМОМ: НЕ оценивай дорогу абстрактно и не делай вид, что перелёт прошёл бесследно! Внутри этого же ответа оцени выезд для каждой путешествующей стороны (${hl?.isAwayTravel ? `"home" (${H})` : ""}${hl?.isAwayTravel && al?.isAwayTravel ? " и " : ""}${al?.isAwayTravel ? `"away" (${A})` : ""}) в объекте "state_at_end.away_logistics_eval" (ключи "home" и/или "away" со структурой {"energyDelta":целое_-12_5,"powerMod":число_-0.55_0.38,"homeEdgeMitigation":число_0_0.10,"impactSummary":"...","firstHalfEffect":"...","secondHalfEffect":"..."}) И сразу отрази этот эффект дороги в предматче, темпе и действиях 1-го тайма!
+`;
+    } else if (mode !== "light" && a > 1) {
+      const shNotes: string[] = [];
+      if (hl?.isAwayTravel && (hl.secondHalfEffect || hl.impactSummary)) {
+        shNotes.push(`${H}: ${hl.secondHalfEffect || hl.impactSummary}`);
+      }
+      if (al?.isAwayTravel && (al.secondHalfEffect || al.impactSummary)) {
+        shNotes.push(`${A}: ${al.secondHalfEffect || al.impactSummary}`);
+      }
+      u += `- ПРОДОЛЖЕНИЕ ВЫЕЗДНОЙ ЛОГИСТИКИ ВО 2-М ТАЙМЕ: вердикт из 1-го тайма переходит с командой во 2-й тайм${shNotes.length ? ` (${shNotes.join("; ")})` : ""}. На минутах 65–90 обязательно покажи накопившийся дорожный эффект в ногах и концентрации выездной команды (подсевшая выносливость, поздние судороги/замены или, наоборот, свежесть от комфортного перелёта), связывая это с тем, как команда двигалась до перерыва!
+`;
+    } else {
+      u += `- УЧИТЫВАЙ ОЦЕНКУ ЛОГИСТИКИ В ЭФИРЕ И ДИНАМИКЕ ТАЙМОВ: отражай фактические детали дороги и вывод по выезду в действиях игроков и комментаторском репортаже!
+`;
+    }
+    u += `
 `;
   }
   u += `5. \u0413\u041B\u0410\u0412\u041D\u042B\u0415 \u0422\u0420\u0415\u041D\u0415\u0420\u042B \u0418 \u0428\u0422\u0410\u0411:
@@ -15752,6 +15959,8 @@ ${broadcastBlock}
   const pResumeIdx = pStarts.indexOf(a);
   const isEtPhase = !!ctx.isExtraTimePhase;
   const etRule = ctx.extraTimeRule || tbRule;
+  const cHomeName = ctx.coaches?.home?.coach?.name || `тренер ${H}`;
+  const cAwayName = ctx.coaches?.away?.coach?.name || `тренер ${A}`;
   u += `
 
 ${broadcastBlock}
@@ -15765,31 +15974,67 @@ ${broadcastBlock}
       u += ` ДЕЙСТВУЕТ ПРАВИЛО ЗОЛОТОГО ГОЛА: как только одна из команд забивает первый гол (type="goal" или "own_goal") в дополнительное время, матч НЕМЕДЛЕННО завершается! Сразу после этого гола поставь событие type="fulltime" на той же минуте и больше НЕ создавай никаких игровых событий.`;
     }
   } else if (a === 1) {
-    u += ` Это НАЧАЛО эфира: перед первым отрезком САМ выбери уникальный, реалистичный сценарий, темп и боевой настрой матча исходя из турнирной таблицы, мотивации обеих команд (например, борьба за 1-е место, медали, выживание или спокойный матч), разницы в классе, тактики, тренеров и профилей игроков — НЕ скатывайся в среднестатистический шаблон — и зафиксируй выбранный сценарий в state_at_end.chosen_scenario. Сначала дай прематч по разделу 0 (события с отрицательными минутами от -15 до -1 и допустимыми для него типами), затем kickoff на 1-й минуте и игру по выбранному сценарию.`;
+    u += ` Это ПЕРВАЯ ЧАСТЬ ЕДИНОЙ ТРАНСЛЯЦИИ (до матча + 1-й тайм + перерыв): перед началом игры САМ выбери уникальный, реалистичный сценарий, темп и боевой настрой матча исходя из турнирной таблицы, мотивации обеих команд (борьба за 1-е место, медали, выживание или спокойный матч), разницы в классе, выездной логистики, тактики, тренеров и профилей игроков — НЕ скатывайся в среднестатистический шаблон — и зафиксируй выбранный сценарий в state_at_end.chosen_scenario.
+- Обязательно верни "state_at_end.voice_continuity_note": короткий (2–3 предложения) паспорт твоего комментаторского голоса, тембра, манеры речи и 2–3 сквозных сюжетных нитей этого матча (чтобы 2-й тайм звучал КАК ТОТ ЖЕ САМЫЙ комментатор и та же трансляция, без смены личности).
+- Сначала дай прематч по разделу 0 (события с отрицательными минутами от -15 до -1 и допустимыми для него типами), затем kickoff на 1-й минуте и игру по выбранному сценарию.
+- ОБЯЗАТЕЛЬНЫЕ ИНТЕРВЬЮ 1-Й ЧАСТИ В "state_at_end.interviews_part1":
+  • "preMatchHome": массив из 2 коротких флеш-Q&A ({"q":"...","a":"..."}) главного тренера «${H}» (${cHomeName}) перед матчем (про настрой, соперника, выезд/поле — БЕЗ предсказаний счёта и минут голов!).
+  • "preMatchAway": массив из 2 коротких флеш-Q&A ({"q":"...","a":"..."}) главного тренера «${A}» (${cAwayName}) перед матчем (БЕЗ предсказаний счёта!).${isBreakEnd || b < totalMin ? `
+  • "halftimePlayerHome": {"playerName":"Точное Имя игрока ${H} из 1-го тайма","qa":[{"q":"...","a":"..."},{"q":"...","a":"..."}]} — флеш-интервью в перерыве игрока «${H}», активно участвовавшего в 1-м тайме (знает ТОЛЬКО события 1-го тайма и счёт к перерыву!).
+  • "halftimePlayerAway": {"playerName":"Точное Имя игрока ${A} из 1-го тайма","qa":[{"q":"...","a":"..."},{"q":"...","a":"..."}]} — то же для «${A}».` : ""}`;
   } else {
-    u += ` Прематч уже прошёл: события с отрицательными минутами НЕ создавай, продолжай ровно с минуты ${a}. Развивай или резко переламывай выбранный сценарий исходя из текущего счёта, карточек, усталости, замен и тренерских корректировок в перерыве, а итог зафиксируй в state_at_end.chosen_scenario, state_at_end.halftime_digest, state_at_end.halftime_adjustments и state_at_end.momentum_note.`;
+    u += ` Прематч уже прошёл: события с отрицательными минутами НЕ создавай, продолжай ровно с минуты ${a}.
+- ЕДИНАЯ ЛИЧНОСТЬ И СВЯЗКА С 1-М ТАЙМОМ (НЕ НОВЫЙ КОММЕНТАТОР!): ты — ТОТ ЖЕ САМЫЙ комментатор/дуэт и та же редакционная мысль, что вела прематч и 1-й тайм! Продолжай те же интонации, метафоры, сюжетные дуги и оценку выездной логистики, опираясь на события 1-го тайма.${ctx.voiceContinuityNote ? `\n- ТВОЙ ПАСПОРТ ГОЛОСА И НИТИ ИЗ 1-ГО ТАЙМА (СТРОГО ДЕРЖИСЬ ЭТОГО): ${ctx.voiceContinuityNote}` : ""}${ctx.halftimeInterviewRecap ? `\n- РЕПЛИКИ ИГРОКОВ В ПЕРЕРЫВЕ У БРОВКИ: ${ctx.halftimeInterviewRecap}` : ""}
+- Развивай или логично переламывай выбранный сценарий исходя из текущего счёта, карточек, усталости, дороги, замен и тренерских корректировок в перерыве; итог обнови в state_at_end.chosen_scenario, state_at_end.voice_continuity_note, state_at_end.halftime_digest, state_at_end.halftime_adjustments и state_at_end.momentum_note.`;
   }
   if (isBreakEnd) {
     const endPNum = breakMins.indexOf(b) + 1;
     u += isEtPhase
       ? ` В КОНЦЕ ЭТОГО ОТРЕЗКА (на ${b}-й мин.) ОБЯЗАТЕЛЬНО дай событие type="halftime" (короткий перерыв перед вторым дополнительным таймом) и обнови "state_at_end.halftime_digest" (2–3 факта).`
-      : ` В КОНЦЕ ЭТОГО ОТРЕЗКА (около ${b}-й мин.) ОБЯЗАТЕЛЬНО дай событие type="halftime" (перерыв после ${endPNum}-го тайма). ОБЯЗАТЕЛЬНЫЙ «КОНСПЕКТ ПЕРЕРЫВА» В "state_at_end.halftime_digest": НЕ ограничивайся одним общим предложением! Верни массив из 3–4 конкретных фактов по итогам ${endPNum}-го тайма: 1) какой рисунок игры сложился, кто владел инициативой и через какие зоны/фланги шли главные атаки и моменты; 2) кто из конкретных игроков выделяется (кто тащит/опасен/спасает, кто проваливается, кто «горит» на ЖК или уже явно «наелся»); 3) какую логичную перестановку, коррекцию темпа или замену делают тренеры обеих команд в перерыве (с учётом их характера и предматчевой установки владельца); 4) главный узел напряжения/уязвимость на старт следующего тайма.`;
+      : ` В КОНЦЕ ЭТОГО ОТРЕЗКА (около ${b}-й мин.) ОБЯЗАТЕЛЬНО дай событие type="halftime" (перерыв после ${endPNum}-го тайма). ОБЯЗАТЕЛЬНЫЙ «КОНСПЕКТ ПЕРЕРЫВА» В "state_at_end.halftime_digest": НЕ ограничивайся одним общим предложением! Верни массив из 3–4 конкретных фактов по итогам ${endPNum}-го тайма: 1) какой рисунок игры сложился, кто владел инициативой и через какие зоны/фланги шли главные атаки и моменты; 2) кто из конкретных игроков выделяется (кто тащит/опасен/спасает, кто проваливается, кто «горит» на ЖК или уже явно «наелся», в т.ч. из-за дороги); 3) какую логичную перестановку, коррекцию темпа или замену делают тренеры обеих команд в перерыве (с учётом их характера и предматчевой установки владельца); 4) главный узел напряжения/уязвимость на старт следующего тайма.`;
+    if (!isEtPhase && a > 1 && (!ctx._interviewsPart1?.halftimePlayerHome || !ctx._interviewsPart1?.halftimePlayerAway)) {
+      u += ` Также верни в "state_at_end.interviews_part1" поля "halftimePlayerHome" и "halftimePlayerAway" (по 2 Q&A уходящих в раздевалку игроков 1-го тайма) и "state_at_end.voice_continuity_note".`;
+    }
   }
   if (pResumeIdx > 0) {
     u += isEtPhase
       ? ` Начни второй тайм дополнительного времени со свистка (type="kickoff" на ${a}-й мин.) и доведи овертайм до развязки.`
-      : ` ПАМЯТЬ ${pResumeIdx + 1}-ГО ТАЙМА: НЕ начинай ${pResumeIdx + 1}-й тайм с чистого листа! Начни отрезок со свистка (type="kickoff" на ${a}-й мин.) и опирайся на «КОНСПЕКТ ПЕРЕРЫВА» сверху: покажи в игре, как работают или ломаются перестановки тренеров из перерыва, развивай/перекрывай проблемные зоны и фланги и учитывай конкретных игроков, которые выделяются, устали или «горят» на жёлтой карточке.`;
+      : ` ПАМЯТЬ ${pResumeIdx + 1}-ГО ТАЙМА: НЕ начинай ${pResumeIdx + 1}-й тайм с чистого листа! Начни отрезок со свистка (type="kickoff" на ${a}-й мин.) и опирайся на «КОНСПЕКТ ПЕРЕРЫВА» и перерывные интервью: покажи в игре, как работают или ломаются перестановки тренеров из перерыва, развивай/перекрывай проблемные зоны и фланги и учитывай конкретных игроков, которые выделяются, устали (в т.ч. от выезда во 2-м тайме) или «горят» на жёлтой карточке.`;
   }
   if (b >= totalMin) {
+    const playedIns = new Set<string>((st?.ins || []).map((x: string) => String(x || "").trim().toLowerCase()));
+    const playedOff = new Set<string>((st?.off || []).map((x: string) => String(x || "").trim().toLowerCase()));
+    const formatRatingRoster = (s: "home" | "away", teamLabel: string) => {
+      const starters: string[] = ctx.lineup?.[s]?.starters || [];
+      const bench: string[] = ctx.lineup?.[s]?.bench || [];
+      const all = [
+        ...starters.map((pid) => ({ pid, role: playedOff.has(String(ctx.names?.[pid] || "").trim().toLowerCase()) ? "старт (ушёл до перерыва)" : "старт" })),
+        ...bench.map((pid) => ({ pid, role: playedIns.has(String(ctx.names?.[pid] || "").trim().toLowerCase()) ? "вышел в 1-м тайме" : "скамейка (если выйдет во 2-м тайме — оцени, если не выйдет — не включай)" }))
+      ];
+      return `${teamLabel}:\n` + all.map((it) => `  - ${it.pid} | ${ctx.names?.[it.pid] || it.pid} | ${ctx.slotPos?.[it.pid] || ctx.pos?.[it.pid] || "ПЗ"} | ${it.role}`).join("\n");
+    };
     u += isEtPhase
       ? ` Это конец дополнительного времени: на ${totalMin}-й минуте (или сразу после золотого гола) заверши событием fulltime.
 ОБЯЗАТЕЛЬНЫЙ ИТОГ УСТАЛОСТИ В "state_at_end.energy_spent" и "state_at_end.referee_eval" (обновлённая оценка с учётом овертайма).`
-      : ` Это конец матча: на ${totalMin}-й минуте (или с учётом добавленных минут ${totalMin}–${totalMin + 4}) заверши событием fulltime; после финального свистка по разделу 0.8 можно добавить 1–3 события (min ${totalMin}–${totalMin + 5}, типы crowd | tactical_note | incident).
+      : ` Это конец матча (вторая половина + всё послематчевое): на ${totalMin}-й минуте (или с учётом добавленных минут ${totalMin}–${totalMin + 4}) заверши событием fulltime; после финального свистка по разделу 0.8 можно добавить 1–3 события (min ${totalMin}–${totalMin + 5}, типы crowd | tactical_note | incident).`;
+    u += `
 ОБЯЗАТЕЛЬНЫЙ ИТОГ УСТАЛОСТИ В "state_at_end.energy_spent": оцени персонально каждого игрока, выходившего на поле в этом матче (оба старта и все замены), кто на сколько % устал ИМЕННО ПО ПРОДЕЛАННОЙ РАБОТЕ В МАТЧЕ (НЕ одинаково по минутам!):
 - Формат: "energy_spent": {"Имя Фамилия": {"spent": целое_0_60, "reason": "коротко почему"}}.
 - Вратари (ВР) почти всё время стоят в воротах, мало бегают и мало устают: 3–10% в обычной игре, 11–16% лишь при множестве сейвов/выходов.
-- Если защитник/опорник стоял сзади и мало двигался — 10–17%. Обычный рабочий матч полевого основы — 18–28%. Жёсткий прессинг весь матч, постоянные рывки по флангу, игра в меньшинстве, тяжёлое поле/жара — 30–46%. Замены в концовке — 3–14%.
-ОЦЕНКА ГЛАВНОГО СУДЬИ В "state_at_end.referee_eval": оцени качество работы главного арбитра ИМЕННО В ЭТОМ МАТЧЕ по 10-балльной шкале (5.0–9.5): {"rating": число, "summary": "кратко за что оценка"}. Закономерная КК или точный пенальти НЕ снижают оценку, если решение верное и игра под контролем.`;
+- Если защитник/опорник стоял сзади и мало двигался — 10–17%. Обычный рабочий матч полевого основы — 18–28%. Жёсткий прессинг весь матч, постоянные рывки по флангу, игра в меньшинстве, длинный выезд, тяжёлое поле/жара — 30–46%. Замены в концовке — 3–14%.
+ОЦЕНКА ГЛАВНОГО СУДЬИ В "state_at_end.referee_eval": оцени качество работы главного арбитра ИМЕННО В ЭТОМ МАТЧЕ по 10-балльной шкале (5.0–9.5): {"rating": число, "summary": "кратко за что оценка"}. Закономерная КК или точный пенальти НЕ снижают оценку, если решение верное и игра под контролем.
+ОБЯЗАТЕЛЬНЫЕ ПОСЛЕМАТЧЕВЫЕ ИНТЕРВЬЮ И ОЦЕНКИ В ТОМ ЖЕ JSON ("state_at_end"):
+1) "interviews_post":
+   - "postMatchHome": массив из 2–3 Q&A главного тренера «${H}» (${cHomeName}) после финального свистка (разбор ОБЕИХ половин матча, перестроек после перерыва, замен, выездной дороги/физики, судейства/VAR и итога).
+   - "postMatchAway": массив из 2–3 Q&A главного тренера «${A}» (${cAwayName}) после финального свистка.
+2) "ratings": массив оценок КАЖДОМУ футболисту из обоих стартов и ВСЕМ игрокам, вышедшим на замену в 1-м или 2-м тайме (НЕ включай тех, кто так и остался на скамейке!):
+   [{"id":"точное_ID_из_справочника_ниже","name":"Имя Фамилия","rating":6.7,"note":"кратко по делу"}].
+   Шкала SofaScore/WhoScored от 4.0 до 10.0 (шаг 0.1): основа за ровный матч 6.4–6.8 (победители ~6.6–7.1, проигравшие ~5.9–6.5); сильный матч без голов/передач 7.1–7.8; герои матча 7.8–9.7 (9.5–10.0 лишь за исторический перформанс); провал/КК/автогол/привоз 4.2–5.8; выход в концовке на 10–15 мин без результативных действий/ошибок 6.0–6.4.
+3) "motmId": "id_лучшего_игрока_матча" (из списка ratings).
+4) "motmInterview": {"headline":"Яркий газетный заголовок","qa":[{"q":"...","a":"..."},{"q":"...","a":"..."}],"mood":"proud|emotional|calm|blunt|fired_up"} — интервью лучшего игрока матча строго об эпизодах, эмоциях, раздевалке и трибунах (КАТЕГОРИЧЕСКИ БЕЗ вопросов и фраз про тактику, схемы или установку тренера!).
+СПРАВОЧНИК ID ИГРОКОВ ДЛЯ "state_at_end.ratings" и "motmId":
+${formatRatingRoster("home", H)}
+${formatRatingRoster("away", A)}`;
   }
   return u;
 }
@@ -17772,6 +18017,7 @@ function extractCanonicalMatchPayload(r: any) {
     || (root.data?.state_at_end && typeof root.data.state_at_end === "object" ? root.data.state_at_end : null)
     || {};
   const chosenScenario = String(rawState.chosen_scenario ?? root.chosen_scenario ?? "").trim();
+  const voiceContinuityNote = String(rawState.voice_continuity_note ?? rawState.voiceContinuityNote ?? root.voice_continuity_note ?? "").trim();
   const halftimeAdjustments = String(rawState.halftime_adjustments ?? root.halftime_adjustments ?? "").trim();
   const rawDigest = rawState.halftime_digest ?? rawState.halftime_summary ?? rawState.first_half_summary ?? root.halftime_digest ?? root.halftime_summary;
   const halftimeDigest = Array.isArray(rawDigest)
@@ -17786,18 +18032,31 @@ function extractCanonicalMatchPayload(r: any) {
   const momentumNote = String(rawState.momentum_note ?? root.momentum_note ?? root.note ?? "").trim();
   const energySpent = rawState.energy_spent ?? rawState.fatigue_report ?? root.energy_spent ?? root.fatigue_report ?? null;
   const refereeEval = rawState.referee_eval ?? root.referee_eval ?? null;
+  const awayLogisticsEval = rawState.away_logistics_eval ?? rawState.awayLogisticsEval ?? root.away_logistics_eval ?? null;
+  const interviewsPart1 = rawState.interviews_part1 ?? rawState.interviewsPart1 ?? root.interviews_part1 ?? null;
+  const interviewsPost = rawState.interviews_post ?? rawState.interviewsPost ?? root.interviews_post ?? null;
+  const ratings = Array.isArray(rawState.ratings) ? rawState.ratings : (Array.isArray(root.ratings) ? root.ratings : null);
+  const motmId = String(rawState.motmId ?? rawState.motm_id ?? root.motmId ?? root.motm_id ?? "").trim() || null;
+  const motmInterview = rawState.motmInterview ?? rawState.motm_interview ?? root.motmInterview ?? root.motm_interview ?? null;
   return {
     rawEvents: Array.isArray(rawEvents) ? rawEvents : [],
     stats: root.stats ?? root.data?.stats ?? null,
     note: momentumNote,
     stateAtEnd: {
       chosen_scenario: chosenScenario,
+      voice_continuity_note: voiceContinuityNote,
       halftime_digest: halftimeDigest,
       halftime_adjustments: halftimeAdjustments,
       momentum_note: momentumNote,
       key_moments: keyMoments,
       energy_spent: energySpent,
-      referee_eval: refereeEval
+      referee_eval: refereeEval,
+      away_logistics_eval: awayLogisticsEval,
+      interviews_part1: interviewsPart1,
+      interviews_post: interviewsPost,
+      ratings,
+      motmId,
+      motmInterview
     }
   };
 }
@@ -17838,6 +18097,7 @@ async function genPeriod(a, b, ctx, prev, note, depth = 0, onAtomicSuccess?: (se
       const halftimeAdjustments = payload.stateAtEnd.halftime_adjustments;
       const digestItems = payload.stateAtEnd.halftime_digest;
       if (chosenScenario) ctx.chosenScenario = chosenScenario;
+      if (payload.stateAtEnd.voice_continuity_note) ctx.voiceContinuityNote = payload.stateAtEnd.voice_continuity_note;
       if (halftimeAdjustments) ctx.halftimeAdjustments = halftimeAdjustments;
       if (payload.stateAtEnd.key_moments.length) ctx.keyMoments = payload.stateAtEnd.key_moments;
       if (digestItems.length) {
@@ -17845,6 +18105,65 @@ async function genPeriod(a, b, ctx, prev, note, depth = 0, onAtomicSuccess?: (se
       } else if (breakMins.includes(b) && (!Array.isArray(ctx.halftimeDigest) || !ctx.halftimeDigest.length)) {
         const fbDigest = [chosenScenario, halftimeAdjustments, payload.stateAtEnd.momentum_note].filter(Boolean);
         if (fbDigest.length) ctx.halftimeDigest = fbDigest;
+      }
+      if (!ctx.isExtraTimePhase && a === 1) {
+        const liveFix = fx(ctx.fid) || {
+          id: ctx.fid,
+          home: ctx.sides?.home?.id,
+          away: ctx.sides?.away?.id,
+          date: ctx.date,
+          time: ctx.time,
+          comp: ctx.compId,
+          neutralField: !!ctx.neutralField
+        };
+        saveFixtureLogisticsAiEvalFromMatch(getLogisticsCtx(), liveFix, payload.stateAtEnd.away_logistics_eval, ctx.weather);
+        if (ctx.sides?.home?.id && ctx.sides?.away?.id) {
+          ctx.awayLogistics = {
+            home: getAwayLogisticsMatchImpact(getLogisticsCtx(), liveFix, ctx.sides.home.id),
+            away: getAwayLogisticsMatchImpact(getLogisticsCtx(), liveFix, ctx.sides.away.id)
+          };
+          for (const side of ["home", "away"] as const) {
+            if (ctx.awayLogistics[side]?.isAwayTravel && liveFix[side]) {
+              const fatCalc = computePlayerFatigue(liveFix[side], liveFix);
+              if (!ctx.fatigue) ctx.fatigue = { home: {}, away: {} };
+              if (!ctx.fatigue[side]) ctx.fatigue[side] = {};
+              for (const pid of [...(ctx.lineup?.[side]?.starters || []), ...(ctx.lineup?.[side]?.bench || [])]) {
+                ctx.fatigue[side][pid] = fatCalc.forPlayer(pid);
+              }
+            }
+          }
+        }
+      }
+      if (!ctx.isExtraTimePhase && payload.stateAtEnd.interviews_part1 && typeof payload.stateAtEnd.interviews_part1 === "object") {
+        ctx._interviewsPart1 = {
+          ...(ctx._interviewsPart1 && typeof ctx._interviewsPart1 === "object" ? ctx._interviewsPart1 : {}),
+          ...payload.stateAtEnd.interviews_part1
+        };
+        const recapBits: string[] = [];
+        for (const [labelSide, rawHt] of [
+          [ctx.sides?.home?.name || "Хозяева", ctx._interviewsPart1.halftimePlayerHome],
+          [ctx.sides?.away?.name || "Гости", ctx._interviewsPart1.halftimePlayerAway]
+        ] as const) {
+          if (rawHt && typeof rawHt === "object") {
+            const pNm = String(rawHt.playerName || rawHt.name || "").trim();
+            const firstAns = Array.isArray(rawHt.qa) && rawHt.qa[0]?.a ? String(rawHt.qa[0].a).trim() : String(rawHt.quote || "").trim();
+            if (pNm || firstAns) recapBits.push(`${labelSide}${pNm ? ` (${pNm})` : ""}: «${firstAns.slice(0, 180)}»`);
+          }
+        }
+        if (recapBits.length) ctx.halftimeInterviewRecap = recapBits.join(" | ");
+      }
+      if (payload.stateAtEnd.interviews_post && typeof payload.stateAtEnd.interviews_post === "object") {
+        ctx._interviewsPart2 = {
+          ...(ctx._interviewsPart2 && typeof ctx._interviewsPart2 === "object" ? ctx._interviewsPart2 : {}),
+          ...payload.stateAtEnd.interviews_post
+        };
+      }
+      if (b >= totalMin && (Array.isArray(payload.stateAtEnd.ratings) || payload.stateAtEnd.motmId || payload.stateAtEnd.motmInterview)) {
+        ctx._matchRatingsData = {
+          ratings: Array.isArray(payload.stateAtEnd.ratings) ? payload.stateAtEnd.ratings : [],
+          motmId: payload.stateAtEnd.motmId || null,
+          motmInterview: payload.stateAtEnd.motmInterview || null
+        };
       }
       const rawEnergy = b >= totalMin ? payload.stateAtEnd.energy_spent : null;
       const rawRefEval = b >= totalMin ? payload.stateAtEnd.referee_eval : null;
@@ -18975,8 +19294,11 @@ async function runMatch(id, opts = {}) {
             }
           }
           if (etCtx.chosenScenario) ctx.chosenScenario = etCtx.chosenScenario;
+          if (etCtx.voiceContinuityNote) ctx.voiceContinuityNote = etCtx.voiceContinuityNote;
           if (etCtx.halftimeAdjustments) ctx.halftimeAdjustments = etCtx.halftimeAdjustments;
           if (etCtx.halftimeDigest) ctx.halftimeDigest = etCtx.halftimeDigest;
+          if (etCtx._interviewsPart2) ctx._interviewsPart2 = etCtx._interviewsPart2;
+          if (etCtx._matchRatingsData) ctx._matchRatingsData = etCtx._matchRatingsData;
           if (![...events].reverse().some((x) => x.type === "fulltime")) {
             const lastEtMin = events.length ? Number(events[events.length - 1].min) || (totalMin + tieRule.extraTotalMinutes) : (totalMin + tieRule.extraTotalMinutes);
             events.push({ min: Math.max(totalMin + tieRule.extraTotalMinutes, lastEtMin), sec: 59, team: "none", type: "fulltime", players: [], pids: [], text: "Свисток об окончании дополнительного времени!" });
@@ -19000,10 +19322,29 @@ async function runMatch(id, opts = {}) {
       f._ownerAt = Date.now();
       let interviews: any = null;
       try {
-        interviews = await generateMatchInterviewsWithAI({ fixture: f, events, ctx, light, lightStats, finalScore: [h, a] });
+        if (!light) {
+          const assembled = assembleMatchInterviewsFromParts({
+            fixture: f,
+            events,
+            ctx,
+            part1: ctx._interviewsPart1,
+            part2: ctx._interviewsPart2,
+            ratingsData: ctx._matchRatingsData,
+            finalScore: [h, a]
+          });
+          interviews = assembled.interviews;
+          if (!assembled.hasAnyAi && hasLLM()) {
+            interviews = await generateMatchInterviewsWithAI({ fixture: f, events, ctx, light, lightStats, finalScore: [h, a] });
+          }
+        } else {
+          interviews = await generateMatchInterviewsWithAI({ fixture: f, events, ctx, light, lightStats, finalScore: [h, a] });
+        }
       } catch (ivErr: any) {
         console.warn("match interviews fallback:", ivErr?.message || ivErr);
       }
+      const aiRatingsPayload = ctx._matchRatingsData && Array.isArray(ctx._matchRatingsData.ratings) && ctx._matchRatingsData.ratings.length > 0
+        ? ctx._matchRatingsData
+        : null;
       await putMatchNow(id, {
         events,
         ctx,
@@ -19012,6 +19353,7 @@ async function runMatch(id, opts = {}) {
         lightStats,
         energyReport,
         refereeReport,
+        ...(aiRatingsPayload ? { aiMatchRatings: aiRatingsPayload } : {}),
         ...(interviews ? { interviews } : {}),
         ...(interviews?.motm?.playerId ? { aiMotmId: interviews.motm.playerId } : {}),
         ...(interviews?.motm?.quote ? {

@@ -1367,96 +1367,16 @@ function buildFactualTeamLogisticsDossier(
   };
 }
 
-const LOGISTICS_AI_SYS = `Ты — спортивный физиолог и аналитик профессиональной футбольной лиги.
-Твоя задача — оценить, как реальные условия выездной логистики повлияли на физическую готовность, сон, психологический настрой, игровой тонус и выносливость команды в предстоящем матче.
+export const AWAY_LOGISTICS_EVAL_GUIDE = `При оценке выездной логистики в 1-й части учитывай комплексно и живо, без шаблонных правил:
+- дистанцию, время в пути, разницу часовых поясов и соответствие окна заезда;
+- транспорт (плацкарт, купе, СВ, комбо авиа+поезд, чартер, минивэны, загородная база) и обстановку на маршруте («Ковёр», погода, отсутствие аэропорта, страховка/резерв);
+- проживание, питание, медаппаратуру (крио, NormaTec), режим и атмосферу (казарма, командный ужин, медиа-влог, приезд семей);
+- трансфер к арене, предматчевую тренировку, доп. сервисы, экипировку, поручение руководства, наличие/устранение дорожных накладок и погоду.`;
 
-Учитывай все детали комплексно и живо, без шаблонных правил:
-- дистанцию, время в пути, разницу часовых поясов и соответствие выбранного окна заезда;
-- транспорт (включая плацкарт, купе, СВ, комбо-маршрут авиа+поезд, чартер, минивэны или загородную базу) и обстановку на маршруте («Ковёр», погода, отсутствие прямого аэропорта, страховка/резерв);
-- проживание, питание, медицинскую аппаратуру (крио, NormaTec), режим и атмосферу (казарма, командный ужин, медиа-влог, приезд семей);
-- трансфер к арене и предматчевую тренировку на выезде;
-- дополнительные сервисы (кофе-станция, тихий этаж, ночная охрана, психолог, автограф-сессия, буфет после игры), полноту 6 пунктов чек-листа и особое поручение руководителя;
-- наличие или устранение дорожных накладок, а также погоду и контекст матча.
-
-Верни СТРОГО валидный JSON без лишнего текста:
-{
-  "energyDelta": целое число от -12 до 5 (влияние дороги, сна и восстановления на стартовую свежесть игроков в %; 0 — нейтральный выезд),
-  "powerMod": число от -0.55 до 0.38 с 2 знаками после запятой (влияние на командную собранность, резкость, настрой и игровой тонус),
-  "homeEdgeMitigation": число от 0.00 до 0.10 (насколько ранняя адаптация/знакомый газон/поддержка гостевого сектора снижают преимущество поля хозяев),
-  "impactSummary": "1–2 живых предложения по-русски без указания числовых процентов, плюсов/минусов или баллов — только суть: как дорога, атмосфера, детали и размещение сказались на состоянии команды",
-  "firstHalfEffect": "краткий вывод (до 15 слов) о вкате команды в первые 45 минут",
-  "secondHalfEffect": "краткий вывод (до 15 слов) о выносливости во втором тайме (70–90 мин)"
-}`;
-
-async function evaluateOneSideWithAi(
-  ctx: AwayLogisticsServerContext,
-  f: any,
-  tid: string,
-  weatherStr?: string
-): Promise<AwayLogisticsAiEvaluation | null> {
-  const geo = isAwayOrTravelFixture(ctx, f, tid);
-  if (!geo.needsTravel) return null;
-
-  const db = ctx.getDb();
-  const key = `${f.id}:${tid}`;
-  const info = buildFactualTeamLogisticsDossier(ctx, f, tid, geo, weatherStr);
-
-  const cached: AwayLogisticsAiEvaluation | null = info.rec
-    ? (info.rec.aiEvaluation || null)
-    : (f.logisticsAiEval?.[tid] || null);
-
-  if (cached && cached.signature === info.signature && cached.evaluatedBy === "ai") {
-    return cached;
-  }
-
-  if (typeof ctx.hasLLM === "function" && ctx.hasLLM() && typeof ctx.llmJSON === "function") {
-    const teamName = ctx.tn(tid);
-    const oppId = f.home === tid ? f.away : f.home;
-    const oppName = ctx.tn(oppId);
-    const compTitle = ctx.compName(f.comp);
-    const roleLabel = geo.role === "neutral" ? "матч на нейтральном поле" : "гостевой матч";
-    const userPrompt = `Команда: «${teamName}» (${roleLabel} против «${oppName}», турнир: ${compTitle}, дата: ${f.date || ""} ${f.time || ""}).\nСтадион: ${geo.destStadium}.\nФактическое досье выезда:\n${info.dossier}\n\nОпредели реальное влияние этого выезда на состояние, настрой и игру команды «${teamName}».`;
-
-    try {
-      const exec = () => ctx.llmJSON!(LOGISTICS_AI_SYS, userPrompt, { task: "away-logistics-eval", temp: 0.48, max: 900 });
-      const raw = typeof ctx.aiCtxRun === "function" ? await ctx.aiCtxRun(exec) : await exec();
-      if (raw && typeof raw === "object") {
-        const energyDelta = Math.round(clampNum(Number(raw.energyDelta ?? 0) || 0, -12, 5));
-        const powerMod = +clampNum(Number(raw.powerMod ?? 0) || 0, -0.55, 0.38).toFixed(2);
-        const homeEdgeMitigation = +clampNum(Number(raw.homeEdgeMitigation ?? 0) || 0, 0, 0.1).toFixed(2);
-        const impactSummary = String(raw.impactSummary || "").trim() || "Команда завершила выезд и подошла к игре в соответствии с графиком поездки.";
-        const firstHalfEffect = String(raw.firstHalfEffect || "").trim() || "Штатный вход в игру";
-        const secondHalfEffect = String(raw.secondHalfEffect || "").trim() || "Стандартная выносливость по ходу второго тайма";
-
-        const evObj: AwayLogisticsAiEvaluation = {
-          signature: info.signature,
-          evaluatedBy: "ai",
-          energyDelta,
-          powerMod,
-          homeEdgeMitigation,
-          impactSummary,
-          firstHalfEffect,
-          secondHalfEffect,
-          evaluatedAt: new Date().toISOString(),
-        };
-
-        if (info.rec && db?.awayLogistics?.[key]) {
-          db.awayLogistics[key].aiEvaluation = evObj;
-          db.awayLogistics[key].promptSummary = info.dossier;
-          db.awayLogistics[key].summaryLine = info.summaryLine;
-        } else {
-          if (!f.logisticsAiEval || typeof f.logisticsAiEval !== "object") f.logisticsAiEval = {};
-          f.logisticsAiEval[tid] = evObj;
-        }
-        ctx.save();
-        return evObj;
-      }
-    } catch {
-      // Fallback below if LLM call fails
-    }
-  }
-
-  const fallbackEv: AwayLogisticsAiEvaluation = {
+function buildDeterministicLogisticsFallback(
+  info: ReturnType<typeof buildFactualTeamLogisticsDossier>
+): AwayLogisticsAiEvaluation {
+  return {
     signature: info.signature,
     evaluatedBy: "fallback",
     energyDelta: 0,
@@ -1469,19 +1389,122 @@ async function evaluateOneSideWithAi(
     secondHalfEffect: "Запас сил зависит от нагрузки по ходу встречи",
     evaluatedAt: new Date().toISOString(),
   };
+}
+
+function persistLogisticsEvaluation(
+  ctx: AwayLogisticsServerContext,
+  f: any,
+  tid: string,
+  info: ReturnType<typeof buildFactualTeamLogisticsDossier>,
+  evObj: AwayLogisticsAiEvaluation,
+  saveDb = true
+) {
+  const db = ctx.getDb();
+  const key = `${f.id}:${tid}`;
   if (info.rec && db?.awayLogistics?.[key]) {
-    if (!db.awayLogistics[key].aiEvaluation || db.awayLogistics[key].aiEvaluation.signature !== info.signature) {
-      db.awayLogistics[key].aiEvaluation = fallbackEv;
-      ctx.save();
-    }
+    db.awayLogistics[key].aiEvaluation = evObj;
+    db.awayLogistics[key].promptSummary = info.dossier;
+    db.awayLogistics[key].summaryLine = info.summaryLine;
   } else {
     if (!f.logisticsAiEval || typeof f.logisticsAiEval !== "object") f.logisticsAiEval = {};
-    if (!f.logisticsAiEval[tid] || f.logisticsAiEval[tid].signature !== info.signature) {
-      f.logisticsAiEval[tid] = fallbackEv;
-      ctx.save();
-    }
+    f.logisticsAiEval[tid] = evObj;
   }
-  return fallbackEv;
+  if (saveDb) ctx.save();
+}
+
+export function saveFixtureLogisticsAiEvalFromMatch(
+  ctx: AwayLogisticsServerContext,
+  f: any,
+  rawEvalBySide: any,
+  weatherStr?: string
+): Record<"home" | "away", AwayLogisticsAiEvaluation | null> {
+  const out: Record<"home" | "away", AwayLogisticsAiEvaluation | null> = { home: null, away: null };
+  if (!f || !f.id) return out;
+  const db = ctx.getDb();
+  const sides: Array<"home" | "away"> = ["home", "away"];
+  const travelSides = sides.filter((s) => {
+    const tid = f[s];
+    return Boolean(tid) && isAwayOrTravelFixture(ctx, f, tid).needsTravel;
+  });
+  if (!travelSides.length) return out;
+
+  const looksLikeDirectEvalObj =
+    rawEvalBySide &&
+    typeof rawEvalBySide === "object" &&
+    !Array.isArray(rawEvalBySide) &&
+    !rawEvalBySide.home &&
+    !rawEvalBySide.away &&
+    (rawEvalBySide.impactSummary !== undefined ||
+      rawEvalBySide.firstHalfEffect !== undefined ||
+      rawEvalBySide.secondHalfEffect !== undefined ||
+      rawEvalBySide.energyDelta !== undefined ||
+      rawEvalBySide.powerMod !== undefined);
+
+  let changed = false;
+  for (const side of travelSides) {
+    const tid = f[side];
+    const geo = isAwayOrTravelFixture(ctx, f, tid);
+    if (!geo.needsTravel) continue;
+    const info = buildFactualTeamLogisticsDossier(ctx, f, tid, geo, weatherStr);
+    const key = `${f.id}:${tid}`;
+    const cached: AwayLogisticsAiEvaluation | null = info.rec
+      ? (info.rec.aiEvaluation || null)
+      : (f.logisticsAiEval?.[tid] || null);
+
+    const raw =
+      rawEvalBySide?.[side] ||
+      rawEvalBySide?.[tid] ||
+      (travelSides.length === 1 && looksLikeDirectEvalObj ? rawEvalBySide : null);
+
+    if (raw && typeof raw === "object") {
+      const energyDelta = Math.round(clampNum(Number(raw.energyDelta ?? 0) || 0, -12, 5));
+      const powerMod = +clampNum(Number(raw.powerMod ?? 0) || 0, -0.55, 0.38).toFixed(2);
+      const homeEdgeMitigation = +clampNum(Number(raw.homeEdgeMitigation ?? 0) || 0, 0, 0.1).toFixed(2);
+      const impactSummary =
+        String(raw.impactSummary || raw.summary || "").trim() ||
+        "Команда завершила выезд и подошла к игре в соответствии с графиком поездки.";
+      const firstHalfEffect =
+        String(raw.firstHalfEffect || raw.first_half_effect || "").trim() || "Штатный вход в игру";
+      const secondHalfEffect =
+        String(raw.secondHalfEffect || raw.second_half_effect || "").trim() ||
+        "Стандартная выносливость по ходу второго тайма";
+
+      const evObj: AwayLogisticsAiEvaluation = {
+        signature: info.signature,
+        evaluatedBy: "ai",
+        energyDelta,
+        powerMod,
+        homeEdgeMitigation,
+        impactSummary,
+        firstHalfEffect,
+        secondHalfEffect,
+        evaluatedAt: new Date().toISOString(),
+      };
+      persistLogisticsEvaluation(ctx, f, tid, info, evObj, false);
+      changed = true;
+      out[side] = evObj;
+      continue;
+    }
+
+    if (cached && cached.signature === info.signature && cached.evaluatedBy === "ai") {
+      out[side] = cached;
+      continue;
+    }
+
+    const fallbackEv = buildDeterministicLogisticsFallback(info);
+    if (
+      !cached ||
+      cached.signature !== info.signature ||
+      (info.rec && db?.awayLogistics?.[key] && !db.awayLogistics[key].aiEvaluation)
+    ) {
+      persistLogisticsEvaluation(ctx, f, tid, info, fallbackEv, false);
+      changed = true;
+    }
+    out[side] = cached && cached.signature === info.signature ? cached : fallbackEv;
+  }
+
+  if (changed) ctx.save();
+  return out;
 }
 
 export async function ensureFixtureLogisticsAiImpact(
@@ -1490,10 +1513,23 @@ export async function ensureFixtureLogisticsAiImpact(
   weatherStr?: string
 ): Promise<void> {
   if (!f || !f.id) return;
+  const db = ctx.getDb();
   const tids = [f.home, f.away].filter((tid, i, arr) => Boolean(tid) && arr.indexOf(tid) === i);
+  let changed = false;
   for (const tid of tids) {
-    await evaluateOneSideWithAi(ctx, f, tid, weatherStr);
+    const geo = isAwayOrTravelFixture(ctx, f, tid);
+    if (!geo.needsTravel) continue;
+    const info = buildFactualTeamLogisticsDossier(ctx, f, tid, geo, weatherStr);
+    const key = `${f.id}:${tid}`;
+    if (info.rec && db?.awayLogistics?.[key]) {
+      if (db.awayLogistics[key].promptSummary !== info.dossier || db.awayLogistics[key].summaryLine !== info.summaryLine) {
+        db.awayLogistics[key].promptSummary = info.dossier;
+        db.awayLogistics[key].summaryLine = info.summaryLine;
+        changed = true;
+      }
+    }
   }
+  if (changed) ctx.save();
 }
 
 /**
@@ -1516,6 +1552,7 @@ export function getAwayLogisticsMatchImpact(
   firstHalfEffect: string;
   secondHalfEffect: string;
   summaryLine: string;
+  dossier: string;
   promptSummary: string;
 } {
   const empty = {
@@ -1531,6 +1568,7 @@ export function getAwayLogisticsMatchImpact(
     firstHalfEffect: "",
     secondHalfEffect: "",
     summaryLine: "",
+    dossier: "",
     promptSummary: "",
   };
   if (!f || !f.id || !tid) return empty;
@@ -1546,7 +1584,7 @@ export function getAwayLogisticsMatchImpact(
   const aiEvaluated = !!(ev && ev.evaluatedBy === "ai");
 
   const aiVerdictPart = hasEv
-    ? ` Заключение нейросети по влиянию выезда: ${ev!.impactSummary} (1-й тайм: ${ev!.firstHalfEffect}; 2-й тайм: ${ev!.secondHalfEffect}).`
+    ? ` Вердикт по выезду из 1-го тайма: ${ev!.impactSummary} (1-й тайм: ${ev!.firstHalfEffect}; 2-й тайм: ${ev!.secondHalfEffect}).`
     : "";
 
   return {
@@ -1562,7 +1600,8 @@ export function getAwayLogisticsMatchImpact(
     firstHalfEffect: ev?.firstHalfEffect || "",
     secondHalfEffect: ev?.secondHalfEffect || "",
     summaryLine: info.summaryLine,
-    promptSummary: info.aiManaged && !hasEv ? "" : `${info.dossier}${aiVerdictPart}`,
+    dossier: info.dossier,
+    promptSummary: `${info.dossier}${aiVerdictPart}`,
   };
 }
 
